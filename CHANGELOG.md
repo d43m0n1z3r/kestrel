@@ -2,7 +2,29 @@
 
 All notable changes to this project will be documented in this file.
 
-## [0.1.0] — 2026-12-21
+## [0.1.0] — 2026-12-22
+
+### UX round 14 — keymap conflicts resolved, contextual guide, mouse support
+
+- **`s` conflict fixed**: services now use `S` start / `x` stop / `R` restart
+  on the Servers tab — the global `s` (sort) works everywhere again with no
+  guards.
+- **`/` scoped honestly**: it filters (and searches, on Hub) only where a
+  filterable list exists — Models, Inventory/Storage, Hub. On Slots/GPUs/
+  Logs it flashes "nothing to filter on this tab" instead of doing nothing.
+- **Contextual footer**: the bottom hint now changes with focus — Models
+  (j/k · / · s · l/u · E · p · c · r · q), Inventory (l/u · D · P · m),
+  Servers (j/k · S/x/R), Hub (→/← · ⏎ · [/] · P · r) — every key documented
+  exactly where it applies; filter mode shows "enter apply · esc cancel".
+- **Hub list⇄tags navigation**: `→` focuses the tag list (j/k then moves the
+  tag selection), `←` returns to the model list; the details pane shows the
+  focus state ("focused" vs "→ focus").
+- **Mouse support**: left click selects rows (Models, Inventory, Storage,
+  Servers, Hub), switches tabs by clicking their titles, and picks Hub tags;
+  the wheel scrolls whichever list is under the cursor. Rendered pane
+  geometry (including table scroll offsets) is captured each frame for
+  hit-testing; capture is enabled at startup and disabled on exit. Verified
+  live by injecting SGR mouse events: row clicks, tab clicks, wheel scrolls.
 
 ### UX round 13 — hardware detail, service control, Hub
 

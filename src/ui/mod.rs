@@ -12,11 +12,12 @@
 //! - **Render heartbeat** (250 ms) keeps TTL countdowns and flash messages
 //!   fresh between data refreshes.
 //!
-//! Keymap (SPEC §6.B footer): `j/k` move · `/` filter · `s` sort · `Enter`
-//! detail drawer · `l` load · `u` unload · `E` free-all · `p` ping · `c` copy ·
-//! `r` refresh · `m` focus models · `1-5` tabs · `Tab` focus · `q` quit.
-//! `l`/`u` operate on the Active selection OR the Inventory selection (tab 1)
-//! — unloaded models are only reachable through the Inventory list.
+//! Keymap: `j/k` move · `/` filter (models/inventory/hub) · `s` sort ·
+//! `l`/`u` load·unload · `D` delete · `P` pull · `E` free-all · `p` ping ·
+//! `c` copy · `r` refresh · `m` focus models · `1-6` tabs · `Tab` focus ·
+//! `q` quit. On [4] Servers: `S` start · `x` stop · `R` restart. On [6] Hub:
+//! `→/←` tags⇄list · `⏎` fetch tags · `[`/`]` tag. Mouse: left click
+//! selects rows/tabs, wheel scrolls the list under the cursor.
 
 pub mod format;
 pub mod render;
@@ -25,10 +26,18 @@ pub mod widgets;
 
 use crate::error::KestrelResult;use crate::model::Snapshot;
 use chrono::{DateTime, Utc};
-use ratatui::crossterm::event::{KeyCode, KeyEventKind};
+use ratatui::crossterm::event::{KeyCode, KeyEventKind, MouseButton, MouseEventKind};
 use render::Focus;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// One input event from the reader thread — keyboard OR mouse.
+#[derive(Debug, Clone, Copy)]
+pub enum InputEvent {
+    Key(KeyCode),
+    /// (column, row, kind) for the events kestrel acts on: left click and wheel.
+    Mouse(u16, u16, MouseEventKind),
+}
 
 /// Mutable TUI session state — shared between the input handler and the
 /// spawned action tasks (flash messages) behind an `Arc<Mutex<…>>`.
@@ -62,6 +71,16 @@ pub struct ViewState {
     pub hub_loading: bool,
     pub hub_tags: Option<(String, Vec<String>)>,
     pub hub_tag_selected: usize,
+    /// Which half of the Hub owns j/k: the model list or the tag list.
+    pub hub_side: HubSide,
+}
+
+/// Hub internal focus: ← list, → tags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HubSide {
+    #[default]
+    List,
+    Tags,
 }
 
 /// A sudo prompt: what to run once the password is submitted.
@@ -100,6 +119,7 @@ impl ViewState {
             hub_loading: false,
             hub_tags: None,
             hub_tag_selected: 0,
+            hub_side: HubSide::List,
         }
     }
 
@@ -171,7 +191,7 @@ pub async fn run(interval: Duration) -> KestrelResult<()> {
     let view: Shared<ViewState> = Arc::new(Mutex::new(ViewState::new()));
 
     let (data_tx, mut data_rx) = tokio::sync::mpsc::unbounded_channel::<Snapshot>();
-    let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel::<KeyCode>();
+    let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel::<InputEvent>();
     let refresh = Arc::new(tokio::sync::Notify::new());
 
     // ── Input thread: 30 ms crossterm poll → instant keystrokes ──────────
@@ -180,12 +200,27 @@ pub async fn run(interval: Duration) -> KestrelResult<()> {
         std::thread::spawn(move || loop {
             let ok = ratatui::crossterm::event::poll(Duration::from_millis(30)).unwrap_or(false);
             if ok {
-                if let Ok(ratatui::crossterm::event::Event::Key(k)) =
-                    ratatui::crossterm::event::read()
-                {
-                    if k.kind == KeyEventKind::Press && tx.send(k.code).is_err() {
-                        break; // receiver dropped → TUI exiting
+                match ratatui::crossterm::event::read() {
+                    Ok(ratatui::crossterm::event::Event::Key(k)) => {
+                        if k.kind == KeyEventKind::Press && tx.send(InputEvent::Key(k.code)).is_err()
+                        {
+                            break; // receiver dropped → TUI exiting
+                        }
                     }
+                    Ok(ratatui::crossterm::event::Event::Mouse(m)) => match m.kind {
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            if tx.send(InputEvent::Mouse(m.column, m.row, m.kind)).is_err() {
+                                break;
+                            }
+                        }
+                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                            if tx.send(InputEvent::Mouse(m.column, m.row, m.kind)).is_err() {
+                                break;
+                            }
+                        }
+                        _ => {} // drags/moves/right-click: ignored
+                    },
+                    _ => {}
                 }
             }
         });
@@ -252,6 +287,12 @@ pub async fn run(interval: Duration) -> KestrelResult<()> {
     drop(input_tx);
 
     let mut terminal = ratatui::init();
+    // Mouse reporting: click-to-select, wheel-to-scroll (restored on exit).
+    use ratatui::crossterm::execute;
+    let _ = execute!(
+        std::io::stdout(),
+        ratatui::crossterm::event::EnableMouseCapture
+    );
     let res = event_loop(
         &mut terminal,
         &theme,
@@ -262,6 +303,10 @@ pub async fn run(interval: Duration) -> KestrelResult<()> {
         refresh,
     )
     .await;
+    let _ = execute!(
+        std::io::stdout(),
+        ratatui::crossterm::event::DisableMouseCapture
+    );
     ratatui::restore(); // panic-safe restore: shell never left corrupted
     res
 }
@@ -271,7 +316,7 @@ async fn event_loop(
     theme: &theme::Theme,
     view: &Shared<ViewState>,
     data: &Shared<Option<Snapshot>>,
-    input_rx: &mut tokio::sync::mpsc::UnboundedReceiver<KeyCode>,
+    input_rx: &mut tokio::sync::mpsc::UnboundedReceiver<InputEvent>,
     data_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Snapshot>,
     refresh: Arc<tokio::sync::Notify>,
 ) -> KestrelResult<()> {
@@ -283,8 +328,12 @@ async fn event_loop(
 
     loop {
         tokio::select! {
-            Some(code) = input_rx.recv() => {
-                match handle_key(view, data, code) {
+            Some(input) = input_rx.recv() => {
+                let action = match input {
+                    InputEvent::Key(code) => handle_key(view, data, code),
+                    InputEvent::Mouse(x, y, kind) => handle_mouse(view, data, x, y, kind),
+                };
+                match action {
                     Action::Quit => return Ok(()),
                     Action::None => {}
                     Action::Refresh => refresh.notify_one(),
@@ -668,13 +717,6 @@ fn handle_key(view: &Shared<ViewState>, data: &Shared<Option<Snapshot>>, code: K
     let hub_focus = view.focus == Focus::Tabs && view.tab == 5;
     let hub_len = render::display_hub(&view).len();
 
-    /// Name of the currently selected Hub entry ("" when none).
-    fn hub_selected_name(view: &ViewState, _hub_len: usize) -> Option<String> {
-        render::display_hub(view)
-            .get(view.hub_selected)
-            .map(|e| e.name.clone())
-    }
-
     match code {
         K::Char('q') | K::Esc => Action::Quit,
         K::Char('j') | K::Down => {
@@ -684,16 +726,15 @@ fn handle_key(view: &Shared<ViewState>, data: &Shared<Option<Snapshot>>, code: K
                 view.srv_selected += 1;
                 let n = snap.map(|s| s.providers.len()).unwrap_or(0);
                 view.srv_selected = view.srv_selected.min(n.saturating_sub(1));
+            } else if hub_focus && view.hub_side == HubSide::Tags {
+                if let Some((_, tags)) = &view.hub_tags {
+                    view.hub_tag_selected =
+                        (view.hub_tag_selected + 1).min(tags.len().saturating_sub(1));
+                }
             } else if hub_focus {
                 view.hub_selected = (view.hub_selected + 1).min(hub_len.saturating_sub(1));
-                // Invalidate stale tags when the selection changes models.
-                let name = hub_selected_name(&view, hub_len);
-                if let Some(name) = name {
-                    if view.hub_tags.as_ref().map(|(n, _)| n != &name).unwrap_or(false) {
-                        view.hub_tags = None;
-                        view.hub_tag_selected = 0;
-                        return Action::HubTags(name);
-                    }
+                if let Some(action) = hub_maybe_fetch_tags(&view) {
+                    return action;
                 }
             } else {
                 view.selected += 1;
@@ -708,19 +749,29 @@ fn handle_key(view: &Shared<ViewState>, data: &Shared<Option<Snapshot>>, code: K
                 view.inv_selected = view.inv_selected.saturating_sub(1);
             } else if servers_focus {
                 view.srv_selected = view.srv_selected.saturating_sub(1);
+            } else if hub_focus && view.hub_side == HubSide::Tags {
+                view.hub_tag_selected = view.hub_tag_selected.saturating_sub(1);
             } else if hub_focus {
                 view.hub_selected = view.hub_selected.saturating_sub(1);
-                let name = hub_selected_name(&view, hub_len);
-                if let Some(name) = name {
-                    if view.hub_tags.as_ref().map(|(n, _)| n != &name).unwrap_or(false) {
-                        view.hub_tags = None;
-                        view.hub_tag_selected = 0;
-                        return Action::HubTags(name);
-                    }
+                if let Some(action) = hub_maybe_fetch_tags(&view) {
+                    return action;
                 }
             } else {
                 view.selected = view.selected.saturating_sub(1);
             }
+            Action::None
+        }
+        // Hub: → focuses the tag list, ← returns to the model list.
+        K::Right if hub_focus => {
+            if view.hub_tags.is_some() {
+                view.hub_side = HubSide::Tags;
+            } else {
+                view.flash_err("hub: press ⏎ first to fetch tag variants");
+            }
+            Action::None
+        }
+        K::Left if hub_focus => {
+            view.hub_side = HubSide::List;
             Action::None
         }
         K::Char('[') if hub_focus => {
@@ -763,15 +814,25 @@ fn handle_key(view: &Shared<ViewState>, data: &Shared<Option<Snapshot>>, code: K
             Action::None
         }
         K::Enter if hub_focus => {
-            let Some(name) = hub_selected_name(&view, hub_len) else {
+            let Some(name) = hub_selected_name(&view) else {
                 view.flash_err("hub: nothing selected");
                 return Action::None;
             };
             view.hub_loading = true;
+            view.hub_side = HubSide::List;
             Action::HubTags(name)
         }
+        // `/` filters (and on Hub, searches) — but only where a filterable
+        // list exists; elsewhere it would silently do nothing.
         K::Char('/') => {
-            view.filtering = true;
+            let filterable = matches!(view.focus, Focus::Models)
+                || inventory_focus
+                || hub_focus;
+            if filterable {
+                view.filtering = true;
+            } else {
+                view.flash_err("filter: nothing to filter on this tab");
+            }
             Action::None
         }
         K::Char('s') if !servers_focus => {
@@ -888,16 +949,16 @@ fn handle_key(view: &Shared<ViewState>, data: &Shared<Option<Snapshot>>, code: K
             );
             Action::None
         }
-        // [4] Servers management: s start · x stop · R restart. Scoped to the
-        // Servers tab so the global `s` (sort) keeps working elsewhere.
-        K::Char('s') | K::Char('x') | K::Char('R') if servers_focus => {
+        // [4] Servers management: S start · x stop · R restart. Capital `S`
+        // avoids colliding with the global `s` (sort).
+        K::Char('S') | K::Char('x') | K::Char('R') if servers_focus => {
             let Some(provider) = snap.and_then(|s| s.providers.get(view.srv_selected)) else {
                 view.flash_err("service: no provider row selected");
                 return Action::None;
             };
             let pid_str = provider.id.clone();
             let verb = match code {
-                K::Char('s') => "start",
+                K::Char('S') => "start",
                 K::Char('x') => "stop",
                 _ => "restart",
             };
@@ -955,7 +1016,7 @@ fn handle_key(view: &Shared<ViewState>, data: &Shared<Option<Snapshot>>, code: K
         }
         // `P` pull/update — ollama tags only (GGUF files are already on disk).
         K::Char('P') if hub_focus => {
-            let Some(name) = hub_selected_name(&view, hub_len) else {
+            let Some(name) = hub_selected_name(&view) else {
                 view.flash_err("hub: nothing selected");
                 return Action::None;
             };
@@ -1023,6 +1084,189 @@ fn handle_key(view: &Shared<ViewState>, data: &Shared<Option<Snapshot>>, code: K
 
 fn view_arc_lock(view: &Shared<ViewState>) -> std::sync::MutexGuard<'_, ViewState> {
     view.lock().unwrap()
+}
+
+/// Name of the currently selected Hub entry (None when the list is empty).
+fn hub_selected_name(view: &ViewState) -> Option<String> {
+    render::display_hub(view)
+        .get(view.hub_selected)
+        .map(|e| e.name.clone())
+}
+
+/// After a hub-list move: if the tags no longer match the selection, clear
+/// them and ask the loop to fetch the new model's variants.
+fn hub_maybe_fetch_tags(view: &ViewState) -> Option<Action> {
+    let name = hub_selected_name(view)?;
+    if view
+        .hub_tags
+        .as_ref()
+        .map(|(n, _)| n != &name)
+        .unwrap_or(false)
+    {
+        return Some(Action::HubTags(name));
+    }
+    None
+}
+
+/// Mouse handling: left click selects (row/tab), wheel scrolls the list under
+/// the cursor. Modals are keyboard-only — the mouse is swallowed there.
+fn handle_mouse(
+    view: &Shared<ViewState>,
+    data: &Shared<Option<Snapshot>>,
+    x: u16,
+    y: u16,
+    kind: MouseEventKind,
+) -> Action {
+    let mut view = view_arc_lock(view);
+    if view.confirm.is_some() || view.password.is_some() || view.filtering {
+        return Action::None;
+    }
+    let geo = render::geometry();
+    let scroll = matches!(kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown);
+    let delta: i64 = match kind {
+        MouseEventKind::ScrollUp => -1,
+        MouseEventKind::ScrollDown => 1,
+        _ => 0,
+    };
+
+    // Tab titles: click switches tabs (top border row of the tabs zone).
+    if !scroll && y == geo.tabs_y {
+        for (i, (x0, x1)) in geo.tabs.iter().enumerate() {
+            if x >= *x0 && x <= *x1 {
+                view.tab = i;
+                view.focus = Focus::Tabs;
+                if i == 5 && view.hub_models.is_none() && !view.hub_loading {
+                    view.hub_loading = true;
+                    return Action::HubSearch;
+                }
+                return Action::None;
+            }
+        }
+        return Action::None;
+    }
+
+    let in_rect = |r: &render::PaneRect| {
+        x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+    };
+    let clicked_row = |r: &render::PaneRect| -> Option<usize> {
+        if in_rect(r) && y > r.y {
+            Some((y - r.y - 1 + r.offset as u16) as usize)
+        } else {
+            None
+        }
+    };
+    let scrolled_row = |_r: &render::PaneRect, current: usize, max: usize| -> usize {
+        let new = current as i64 + delta;
+        new.clamp(0, max.saturating_sub(1) as i64) as usize
+    };
+
+    // Hub tag lines live in the details pane (right column).
+    if view.focus == Focus::Tabs && view.tab == 5 {
+        if let Some((tx, ty, count)) = geo.hub_tags {
+            if x >= tx && y >= ty && (y - ty) < count {
+                if !scroll {
+                    view.hub_tag_selected = (y - ty) as usize;
+                    view.hub_side = HubSide::Tags;
+                }
+                return Action::None;
+            }
+        }
+        if let Some(r) = &geo.hub {
+            if in_rect(r) {
+                view.focus = Focus::Tabs;
+                view.tab = 5;
+                if scroll {
+                    let len = render::display_hub(&view).len();
+                    let new = scrolled_row(r, view.hub_selected, len);
+                    if new != view.hub_selected {
+                        view.hub_selected = new;
+                        return hub_maybe_fetch_tags(&view).unwrap_or(Action::None);
+                    }
+                    return Action::None;
+                }
+                if let Some(idx) = clicked_row(r) {
+                    view.hub_selected = idx;
+                    view.hub_side = HubSide::List;
+                    return hub_maybe_fetch_tags(&view).unwrap_or(Action::None);
+                }
+                return Action::None;
+            }
+        }
+        return Action::None;
+    }
+
+    if let Some(r) = &geo.models {
+        if in_rect(r) {
+            view.focus = Focus::Models;
+            if scroll {
+                let len = data
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|s| render::display_list(s, &view).len())
+                    .unwrap_or(0);
+                view.selected = scrolled_row(r, view.selected, len);
+            } else if let Some(idx) = clicked_row(r) {
+                view.selected = idx;
+            }
+            return Action::None;
+        }
+    }
+    if let Some(r) = &geo.inventory {
+        if in_rect(r) && view.tab == 0 {
+            view.focus = Focus::Tabs;
+            view.tab = 0;
+            if scroll {
+                let len = data
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|s| render::display_inventory(s, &view).len())
+                    .unwrap_or(0);
+                view.inv_selected = scrolled_row(r, view.inv_selected, len);
+            } else if let Some(idx) = clicked_row(r) {
+                view.inv_selected = idx;
+            }
+            return Action::None;
+        }
+    }
+    if let Some(r) = &geo.storage {
+        if in_rect(r) && view.tab == 1 {
+            view.focus = Focus::Tabs;
+            view.tab = 1;
+            if scroll {
+                let len = data
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|s| render::display_inventory(s, &view).len())
+                    .unwrap_or(0);
+                view.inv_selected = scrolled_row(r, view.inv_selected, len);
+            } else if let Some(idx) = clicked_row(r) {
+                view.inv_selected = idx;
+            }
+            return Action::None;
+        }
+    }
+    if let Some(r) = &geo.servers {
+        if in_rect(r) {
+            view.focus = Focus::Tabs;
+            view.tab = 3;
+            let len = data
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|s| s.providers.len())
+                .unwrap_or(0);
+            if scroll {
+                view.srv_selected = scrolled_row(r, view.srv_selected, len);
+            } else if let Some(idx) = clicked_row(r) {
+                view.srv_selected = idx.min(len.saturating_sub(1));
+            }
+            return Action::None;
+        }
+    }
+    Action::None
 }
 
 /// Clamp whichever selection the current focus owns.

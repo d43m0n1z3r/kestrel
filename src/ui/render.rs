@@ -15,6 +15,65 @@ use ratatui::style::{Modifier, Style};
 use ratatui::symbols::border;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, TableState};
+use std::sync::Mutex;
+
+/// Last-frame pane geometry for mouse hit-testing (written during render,
+/// read by the input handler). Not serialized anywhere — pure UI plumbing.
+#[derive(Debug, Clone, Default)]
+pub struct PaneRect {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+    /// First visible data row (table scroll offset).
+    pub offset: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Geometry {
+    /// Tab title x-ranges on the tabs-zone top border row.
+    pub tabs: Vec<(u16, u16)>,
+    pub tabs_y: u16,
+    pub models: Option<PaneRect>,
+    pub inventory: Option<PaneRect>,
+    pub storage: Option<PaneRect>,
+    pub servers: Option<PaneRect>,
+    pub hub: Option<PaneRect>,
+    /// Hub tag lines in the details pane: (x, first-line y, visible count).
+    pub hub_tags: Option<(u16, u16, u16)>,
+}
+
+static GEOMETRY: Mutex<Geometry> = Mutex::new(Geometry::new());
+
+impl Geometry {
+    const fn new() -> Self {
+        Self {
+            tabs: Vec::new(),
+            tabs_y: 0,
+            models: None,
+            inventory: None,
+            storage: None,
+            servers: None,
+            hub: None,
+            hub_tags: None,
+        }
+    }
+}
+
+/// Snapshot of the last rendered geometry (for the mouse handler).
+pub fn geometry() -> Geometry {
+    GEOMETRY.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+fn set_geometry(f: impl FnOnce(&mut Geometry)) {
+    if let Ok(mut g) = GEOMETRY.lock() {
+        f(&mut g);
+    }
+}
+
+fn pane(inner: Rect, offset: usize) -> PaneRect {
+    PaneRect { x: inner.x, y: inner.y, w: inner.width, h: inner.height, offset }
+}
 
 use crate::model::{LoadedInstance, ModelAsset, Snapshot};
 use crate::ui::theme::Theme;
@@ -776,6 +835,8 @@ fn draw_active_models(
         .block(Block::default());
     let mut state = TableState::default().with_selected(Some(view.selected));
     frame.render_stateful_widget(table, inner, &mut state);
+    let offset = state.offset();
+    set_geometry(|g| g.models = Some(pane(inner, offset)));
 }
 
 fn loaded_row(inst: &LoadedInstance, snap: &Snapshot, theme: &Theme, now: DateTime<Utc>) -> Row<'static> {
@@ -876,7 +937,8 @@ fn draw_details_pane(
         frame.render_widget(Paragraph::new(lines), inner);
     };
 
-    // Hub tab → remote model details with tag variants.
+    // Hub tab → remote model details with tag variants. Rendered in two
+    // fixed areas so the tag lines have exact row positions (mouse clicks).
     if view.focus == Focus::Tabs && view.tab == 5 {
         let entries = display_hub(view);
         let Some(entry) = entries.get(view.hub_selected) else {
@@ -889,34 +951,40 @@ fn draw_details_pane(
                 Span::raw(v),
             ])
         };
-        let mut lines: Vec<Line<'static>> = Vec::new();
-        lines.push(kv("model", entry.name.clone()));
+        let mut info: Vec<Line<'static>> = Vec::new();
+        info.push(kv("model", entry.name.clone()));
         if !entry.desc.is_empty() {
-            lines.push(kv("about", entry.desc.clone()));
+            info.push(kv("about", entry.desc.clone()));
         }
-        lines.push(kv("source", "ollama.com registry".to_string()));
-        lines.push(Line::from(""));
+        info.push(kv("source", "ollama.com registry".to_string()));
+        let info_h = info.len() as u16 + 1; // + blank separator
+        let [info_z, tags_z, hint_z] = Layout::vertical([
+            Constraint::Length(info_h),
+            Constraint::Min(0),
+            Constraint::Length(1),
+        ])
+        .areas::<3>(inner);
+        frame.render_widget(Paragraph::new(info), info_z);
+
         match &view.hub_tags {
             Some((n, tags)) if n == &entry.name => {
-                lines.push(Line::from(Span::styled(
-                    format!(" tags ({} · [/] select):", tags.len()),
+                let mut tag_lines: Vec<Line<'static>> = Vec::new();
+                tag_lines.push(Line::from(Span::styled(
+                    format!(
+                        " tags ({} · {}) — ← list, j/k select",
+                        tags.len(),
+                        if view.hub_side == super::HubSide::Tags { "focused" } else { "→ focus" }
+                    ),
                     Style::new().fg(theme.dim),
                 )));
-                let start = view
-                    .hub_tag_selected
-                    .saturating_sub(6);
-                for (i, tag) in tags
-                    .iter()
-                    .enumerate()
-                    .skip(start)
-                    .take(12)
-                {
+                let start = view.hub_tag_selected.saturating_sub(8);
+                for (i, tag) in tags.iter().enumerate().skip(start).take(tags_z.height.saturating_sub(1) as usize) {
                     let style = if i == view.hub_tag_selected {
                         Style::new().fg(theme.ok).bold()
                     } else {
                         Style::new().fg(theme.label)
                     };
-                    lines.push(Line::from(Span::styled(
+                    tag_lines.push(Line::from(Span::styled(
                         format!(
                             "  {} {}:{}",
                             if i == view.hub_tag_selected { "▸" } else { " " },
@@ -926,22 +994,30 @@ fn draw_details_pane(
                         style,
                     )));
                 }
+                frame.render_widget(Paragraph::new(tag_lines), tags_z);
+                // Exact hit-test geometry for tag lines (click/wheel targets).
+                let visible = tags_z.height.saturating_sub(1) as u16;
+                set_geometry(|g| {
+                    g.hub_tags = Some((tags_z.x, tags_z.y + 1, visible));
+                });
             }
             _ => {
-                lines.push(Line::from(Span::styled(
-                    " Enter fetch tag variants…",
-                    Style::new().fg(theme.dim),
-                )));
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        " ⏎ fetch tag variants…",
+                        Style::new().fg(theme.dim),
+                    ))),
+                    tags_z,
+                );
+                set_geometry(|g| g.hub_tags = None);
             }
         }
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            " P pull selected (modal confirm)",
-            Style::new().fg(theme.dim),
-        )));
         frame.render_widget(
-            Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }),
-            inner,
+            Paragraph::new(Line::from(Span::styled(
+                " P pull selected (modal confirm)",
+                Style::new().fg(theme.dim),
+            ))),
+            hint_z,
         );
         return;
     }
@@ -1074,17 +1150,28 @@ fn draw_tabs_zone(
         return;
     }
     let mut spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+    let mut tab_ranges: Vec<(u16, u16)> = Vec::new();
+    let mut cursor_x = area.x + 1;
     for (i, name) in TAB_TITLES.iter().enumerate() {
         if i > 0 {
             spans.push(Span::styled("  ", Style::new().fg(theme.dim)));
+            cursor_x += 2;
         }
+        let label = format!("[{}] {name}", i + 1);
+        let label_w = label.chars().count() as u16;
+        tab_ranges.push((cursor_x, cursor_x + label_w));
+        cursor_x += label_w;
         let style = if focused && i == tab % TAB_TITLES.len() {
             Style::new().fg(theme.ok).bold()
         } else {
             Style::new().fg(theme.label)
         };
-        spans.push(Span::styled(format!("[{}] {name}", i + 1), style));
+        spans.push(Span::styled(label, style));
     }
+    set_geometry(|g| {
+        g.tabs = tab_ranges;
+        g.tabs_y = area.y;
+    });
     let block = Block::bordered()
         .border_set(border::ROUNDED)
         .title(Line::from(spans))
@@ -1177,6 +1264,8 @@ fn draw_hub_tab(
     .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED));
     let mut state = TableState::default().with_selected(Some(view.hub_selected));
     frame.render_stateful_widget(table, inner, &mut state);
+    let offset = state.offset();
+    set_geometry(|g| g.hub = Some(pane(inner, offset)));
 }
 
 /// Tab [1]: disk-truth inventory, filtered by substring on canonical id /
@@ -1245,6 +1334,14 @@ fn draw_inventory_tab(
         None
     });
     frame.render_stateful_widget(table, area, &mut state);
+    let offset = state.offset();
+    set_geometry(|g| {
+        if view.tab == 0 {
+            g.inventory = Some(pane(area, offset));
+        } else {
+            g.storage = Some(pane(area, offset));
+        }
+    });
 }
 
 /// Tab [2]: unique vs apparent footprint per model (dupe candidates).
@@ -1298,6 +1395,8 @@ fn draw_storage_tab(
         None
     });
     frame.render_stateful_widget(table, area, &mut state);
+    let offset = state.offset();
+    set_geometry(|g| g.storage = Some(pane(area, offset)));
 }
 
 /// Tab [3]: per-instance slots / queue / KV cache.
@@ -1516,10 +1615,11 @@ fn draw_gpus_tab(
     let srv_block = Block::bordered()
         .border_set(border::ROUNDED)
         .title(Span::styled(
-            " Servers · [s] start [x] stop [R] restart ",
+            " Servers · [S] start [x] stop [R] restart ",
             Style::new().fg(theme.label).bold(),
         ))
         .border_style(Style::new().fg(theme.border));
+    let srv_inner = srv_block.inner(srv_z);
     let srv_table = Table::new(
         srv_rows,
         [
@@ -1535,6 +1635,8 @@ fn draw_gpus_tab(
     .block(srv_block);
     let mut state = TableState::default().with_selected(Some(view.srv_selected));
     frame.render_stateful_widget(srv_table, srv_z, &mut state);
+    let offset = state.offset();
+    set_geometry(|g| g.servers = Some(pane(srv_inner, offset)));
 }
 
 /// Tab [5]: live logs — kestrel's always-on event log + captured
@@ -1571,8 +1673,8 @@ fn draw_logs_tab(frame: &mut ratatui::Frame, area: Rect, snap: &Snapshot, theme:
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-/// Footer: live key hints; doubles as the action-flash area for ~4 s after
-/// any `l`/`u`/`E`/`c` keypress.
+/// Footer: contextual key guide for the focused pane (doubles as the
+/// action-flash area for a few seconds after any action).
 fn draw_hint(
     frame: &mut ratatui::Frame,
     area: Rect,
@@ -1596,13 +1698,80 @@ fn draw_hint(
             return;
         }
     }
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            " j/k move  m models  / filter·esc back  s sort  [1]+l/u load·unload  D del·P pull  E free  p ping  c copy  r refresh  q quit",
-            Style::new().fg(theme.dim),
-        ))),
-        area,
-    );
+    use super::HubSide;
+    let dim = Style::new().fg(theme.dim);
+    let key = |k: &str, d: &str| -> Line<'static> {
+        Line::from(vec![
+            Span::styled(format!(" {k} "), Style::new().fg(theme.label).bold()),
+            Span::styled(format!("{d}  "), dim),
+        ])
+    };
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut push_line = |ls: Vec<Line<'static>>| {
+        for l in ls {
+            for s in l.spans {
+                spans.push(s);
+            }
+        }
+    };
+    if view.filtering {
+        push_line(vec![key("type", "to search"), key("enter", "apply"), key("esc", "cancel")]);
+    } else if view.focus == Focus::Models {
+        push_line(vec![
+            key("j/k", "move"),
+            key("scroll", "move"),
+            key("/", "filter"),
+            key("s", "sort"),
+            key("l/u", "load·unload"),
+            key("E", "free"),
+            key("p", "ping"),
+            key("c", "copy"),
+            key("r", "refresh"),
+            key("q", "quit"),
+        ]);
+    } else {
+        let tab = view.tab % TAB_TITLES.len();
+        match tab {
+            0 | 1 => push_line(vec![
+                key("j/k", "move"),
+                key("scroll", "move"),
+                key("/", "filter"),
+                key("l/u", "load·unload"),
+                key("D", "delete"),
+                key("P", "pull"),
+                key("m", "models"),
+                key("q", "quit"),
+            ]),
+            2 => push_line(vec![
+                key("slots", "parallel request slots"),
+                key("m", "models"),
+                key("q", "quit"),
+            ]),
+            3 => push_line(vec![
+                key("j/k", "select"),
+                key("click", "select"),
+                key("S", "start"),
+                key("x", "stop"),
+                key("R", "restart"),
+                key("m", "models"),
+                key("q", "quit"),
+            ]),
+            4 => push_line(vec![key("logs", "event + server + provider"), key("q", "quit")]),
+            _ => push_line(vec![
+                key("j/k", "move"),
+                key("→/←", "tags⇄list"),
+                key("scroll", "move"),
+                key("/", "search"),
+                key("⏎", "tags"),
+                key("[/]", "tag"),
+                key("P", "pull"),
+                key("r", "refetch"),
+                key("q", "quit"),
+            ]),
+        }
+    }
+    let _ = HubSide::List;
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 // ---------------------------------------------------------------------------
