@@ -53,11 +53,16 @@ pub struct ViewState {
     /// Last unloaded target (ollama tag or llama.cpp path) — `l` prefers it so
     /// "unload then re-load the same thing" is a single keypress.
     pub last_unloaded: Option<String>,
-    /// Armed destructive delete: (target, deadline). First `D` arms; a second
-    /// `D` on the same target before the deadline executes it.
-    pending_delete: Option<(String, DateTime<Utc>)>,
+    /// Modal confirmation awaiting y/n — set by `l`/`u`/`D`/`P`/`E`.
+    pub confirm: Option<Confirm>,
 }
 
+impl ViewState {
+    /// Arm a modal: stash the action until the user answers y/n.
+    pub fn ask(&mut self, action: Action, text: String, danger: bool) {
+        self.confirm = Some(Confirm { action, text, danger });
+    }
+}
 impl ViewState {
     fn new() -> Self {
         Self {
@@ -71,7 +76,7 @@ impl ViewState {
             drawer_open: false,
             flash: None,
             last_unloaded: None,
-            pending_delete: None,
+            confirm: None,
         }
     }
 
@@ -87,7 +92,8 @@ impl ViewState {
 type Shared<T> = Arc<Mutex<T>>;
 
 /// What one keypress asks the loop to do.
-enum Action {
+#[derive(Debug, Clone)]
+pub enum Action {
     None,
     Quit,
     Refresh,
@@ -101,6 +107,15 @@ enum Action {
     Delete(String),
     /// Pull/update an ollama tag (background, flash progress).
     Pull(String),
+}
+
+/// A modal confirmation: the action to run on `y` and what to tell the user.
+#[derive(Debug, Clone)]
+pub struct Confirm {
+    pub action: Action,
+    pub text: String,
+    /// True for irreversible ops (delete) — red styling + stronger warning.
+    pub danger: bool,
 }
 
 /// Run the interactive TUI until the user quits (`q` / Ctrl+C).
@@ -393,6 +408,21 @@ fn handle_key(view: &Shared<ViewState>, data: &Shared<Option<Snapshot>>, code: K
     use KeyCode as K;
 
     let mut view = view_arc_lock(view);
+    // A pending confirmation swallows every key except its answers — even
+    // `q` (an accidental quit behind a modal would lose the TUI) and `/`.
+    if view.confirm.is_some() {
+        return match code {
+            K::Char('y') | K::Enter => match view.confirm.take() {
+                Some(c) => c.action,
+                None => Action::None,
+            },
+            K::Char('n') | K::Esc => {
+                view.confirm = None;
+                Action::None
+            }
+            _ => Action::None,
+        };
+    }
     if view.filtering {
         return match code {
             K::Enter | K::Esc => {
@@ -532,7 +562,10 @@ fn handle_key(view: &Shared<ViewState>, data: &Shared<Option<Snapshot>>, code: K
                     })
             };
             match target {
-                Some(tag) => Action::Load(tag),
+                Some(tag) => {
+                    view.ask(Action::Load(tag.clone()), format!("Load `{tag}`?"), false);
+                    Action::None
+                }
                 None => {
                     view.flash_err("load: selection has no ollama tag or llama.cpp path");
                     Action::None
@@ -558,17 +591,30 @@ fn handle_key(view: &Shared<ViewState>, data: &Shared<Option<Snapshot>>, code: K
                     })
             };
             match target {
-                Some(tag) => Action::Unload(tag),
+                Some(tag) => {
+                    let what = if tag.starts_with('/') {
+                        "Stop server + unload".to_string()
+                    } else {
+                        "Unload".to_string()
+                    };
+                    view.ask(Action::Unload(tag.clone()), format!("{what} `{tag}`?"), false);
+                    Action::None
+                }
                 None => {
                     view.flash_err("unload: selection has no ollama tag or llama.cpp path");
                     Action::None
                 }
             }
         }
-        K::Char('E') => Action::Free,
-        // `D` delete — two-press confirm: first press arms (6 s window),
-        // second press on the SAME target executes. Only meaningful on the
-        // inventory/storage selection.
+        K::Char('E') => {
+            view.ask(
+                Action::Free,
+                "Evict ALL loaded models to free VRAM?".to_string(),
+                false,
+            );
+            Action::None
+        }
+        // `D` delete — modal confirmation (irreversible).
         K::Char('D') => {
             let Some(target) = inventory_focus
                 .then(|| inventory.get(view.inv_selected))
@@ -583,21 +629,12 @@ fn handle_key(view: &Shared<ViewState>, data: &Shared<Option<Snapshot>>, code: K
                 view.flash_err("delete: this model is loaded — unload it first");
                 return Action::None;
             }
-            let now = Utc::now();
-            match &view.pending_delete {
-                Some((armed, deadline)) if *armed == target && *deadline > now => {
-                    view.pending_delete = None;
-                    Action::Delete(target)
-                }
-                _ => {
-                    view.pending_delete =
-                        Some((target.clone(), now + chrono::Duration::seconds(6)));
-                    view.flash_err(format!(
-                        "⚠ press D again within 6s to delete {target}"
-                    ));
-                    Action::None
-                }
-            }
+            view.ask(
+                Action::Delete(target.clone()),
+                format!("Permanently delete `{target}` from disk?"),
+                true,
+            );
+            Action::None
         }
         // `P` pull/update — ollama tags only (GGUF files are already on disk).
         K::Char('P') => {
@@ -609,7 +646,14 @@ fn handle_key(view: &Shared<ViewState>, data: &Shared<Option<Snapshot>>, code: K
                 return Action::None;
             };
             match ollama_tag_of_asset(asset) {
-                Some(tag) => Action::Pull(tag),
+                Some(tag) => {
+                    view.ask(
+                        Action::Pull(tag.clone()),
+                        format!("Pull/update `{tag}`? (downloads from the registry)"),
+                        false,
+                    );
+                    Action::None
+                }
                 None => {
                     view.flash_err("pull: only ollama models can be pulled (loose GGUFs are already on disk)");
                     Action::None

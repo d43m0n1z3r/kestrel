@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [0.1.0] — 2026-12-21
 
+### UX round 10 — modal confirmations for every state-changing key
+
+- **Centered confirmation modals** replace the two-press delete flash: `D`
+  (delete, red ⚠ styling + "cannot be undone"), `P` (pull/update),
+  `l` (load), `u` (unload/stop server) and `E` (free-all) now all ask first.
+  Only `y`/Enter run the action; `n`/Esc cancels; **every other key —
+  including `q` and `/` — is swallowed** so a mis-key behind the modal can
+  neither quit the TUI nor fire anything. Verified live: all five modals
+  render, cancel leaves nothing executed.
+
 ### UX round 9 — one row per real model, aliases, inventory management
 
 - **`ls` dropped models with `:unknown` ids** (observed: bonsai-4b vanished —

@@ -14,7 +14,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::symbols::border;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState};
+use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, TableState};
 
 use crate::model::{LoadedInstance, ModelAsset, Snapshot};
 use crate::ui::theme::Theme;
@@ -152,6 +152,57 @@ pub fn draw(
     if hint_h > 0 {
         draw_hint(frame, hint_z, theme, view, now);
     }
+    // Modal confirmations render last, centered over everything.
+    draw_confirm_modal(frame, area, theme, view);
+}
+
+/// Centered modal for pending confirmations (`l`/`u`/`D`/`P`/`E`): the only
+/// live keys are `y`/Enter (run) and `n`/Esc (cancel) — everything else,
+/// including `q`, is swallowed so an accidental press behind the modal can't
+/// quit the TUI or fire an action.
+fn draw_confirm_modal(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    theme: &Theme,
+    view: &super::ViewState,
+) {
+    let Some(confirm) = &view.confirm else { return };
+    let text_w = confirm.text.chars().count() as u16;
+    let width = (text_w + 8).clamp(40, 76).min(area.width);
+    let height = 7.min(area.height);
+    let x = area.x + (area.width.saturating_sub(width)) / 2;
+    let y = area.y + (area.height.saturating_sub(height)) / 2;
+    let rect = Rect { x, y, width, height };
+
+    let color = if confirm.danger { theme.err } else { theme.warn };
+    frame.render_widget(Clear, rect);
+    let block = Block::bordered()
+        .border_set(border::ROUNDED)
+        .title(Span::styled(
+            if confirm.danger { " ⚠ Confirm delete " } else { " Confirm " },
+            Style::new().fg(color).bold(),
+        ))
+        .border_style(Style::new().fg(color));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::from(Span::raw(format!(" {}", confirm.text))));
+    lines.push(Line::from(""));
+    if confirm.danger {
+        lines.push(Line::from(Span::styled(
+            " this cannot be undone",
+            Style::new().fg(theme.err),
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        " y confirm · n/Esc cancel",
+        Style::new().fg(theme.dim),
+    )));
+    frame.render_widget(
+        Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }),
+        inner,
+    );
 }
 
 // ---------------------------------------------------------------------------
