@@ -106,12 +106,12 @@ jobs:
             **Linux / macOS**
             ```bash
             curl --proto '=https' --tlsv1.2 -fsSL \
-              https://raw.githubusercontent.com/daemonizer/kestrel/main/install.sh | sh
+              https://raw.githubusercontent.com/d43m0n1z3r/kestrel/main/install.sh | sh
             ```
 
             **Windows (PowerShell)**
             ```powershell
-            irm https://raw.githubusercontent.com/daemonizer/kestrel/main/install.ps1 | iex
+            irm https://raw.githubusercontent.com/d43m0n1z3r/kestrel/main/install.ps1 | iex
             ```
 
             Or download a binary below, verify the `.sha256` sidecar, and drop

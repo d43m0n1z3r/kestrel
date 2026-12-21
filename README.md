@@ -6,9 +6,9 @@
 *htop · nvtop · ncdu · docker — for every model on your machine.*
 
 [![Rust](https://img.shields.io/badge/rust-1.88+-dea584?style=flat-square&logo=rust&logoColor=white)](https://rustup.rs)
-[![Tests](https://img.shields.io/badge/tests-243%20passing-4c1?style=flat-square)](https://github.com/daemonizer/kestrel)
+[![Tests](https://img.shields.io/badge/tests-243%20passing-4c1?style=flat-square)](https://github.com/d43m0n1z3r/kestrel)
 [![License: MIT](https://img.shields.io/badge/license-MIT-a2d2ff?style=flat-square)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-linux%20%7C%20macos%20%7C%20windows-lightgrey?style=flat-square)](https://github.com/daemonizer/kestrel)
+[![Platform](https://img.shields.io/badge/platform-linux%20%7C%20macos%20%7C%20windows-lightgrey?style=flat-square)](https://github.com/d43m0n1z3r/kestrel)
 
 </div>
 
@@ -47,12 +47,12 @@ model, one glance tells you what's eating your VRAM, one command reclaims it.
 **Linux / macOS**
 ```bash
 curl --proto '=https' --tlsv1.2 -fsSL \
-  https://raw.githubusercontent.com/daemonizer/kestrel/main/install.sh | sh
+  https://raw.githubusercontent.com/d43m0n1z3r/kestrel/main/install.sh | sh
 ```
 
 **Windows (PowerShell)**
 ```powershell
-irm https://raw.githubusercontent.com/daemonizer/kestrel/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/d43m0n1z3r/kestrel/main/install.ps1 | iex
 ```
 
 Both install the latest release with a SHA-256 checksum check, to
@@ -65,7 +65,7 @@ If [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) is installed,
 ### Build from source
 
 ```bash
-git clone https://github.com/daemonizer/kestrel && cd kestrel
+git clone https://github.com/d43m0n1z3r/kestrel && cd kestrel
 cargo install --path .                    # lean, read-only core
 cargo install --path . --features full    # + daemon (SQLite) & proxy (axum)
 ```

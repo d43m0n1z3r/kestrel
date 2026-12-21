@@ -16,7 +16,7 @@ We welcome contributions from all developers and users who want to contribute to
 
 ```bash
 # Clone repository
-git clone https://github.com/daemonizer/kestrel.git
+git clone https://github.com/d43m0n1z3r/kestrel.git
 cd kestrel
 
 # Install dependencies

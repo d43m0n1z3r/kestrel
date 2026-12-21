@@ -1,12 +1,12 @@
 #!/usr/bin/env sh
 # kestrel installer — Linux & macOS.
 # Usage:  curl --proto '=https' --tlsv1.2 -fsSL \
-#           https://raw.githubusercontent.com/daemonizer/kestrel/main/install.sh | sh
+#           https://raw.githubusercontent.com/d43m0n1z3r/kestrel/main/install.sh | sh
 # Env:    KESTREL_VERSION=v0.1.0   pin a release (default: latest)
 #         KESTREL_INSTALL_DIR=...  install prefix bin dir (default: ~/.local/bin)
 set -eu
 
-REPO="daemonizer/kestrel"
+REPO="d43m0n1z3r/kestrel"
 BIN_NAME="kestrel"
 
 say()  { printf '%s\n' "$*"; }

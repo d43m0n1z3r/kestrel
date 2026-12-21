@@ -1,10 +1,10 @@
 # kestrel installer — Windows (PowerShell 5+ / 7+).
-# Usage:  irm https://raw.githubusercontent.com/daemonizer/kestrel/main/install.ps1 | iex
+# Usage:  irm https://raw.githubusercontent.com/d43m0n1z3r/kestrel/main/install.ps1 | iex
 # Env:    $env:KESTREL_VERSION = "v0.1.0"   (default: latest)
 #         $env:KESTREL_INSTALL_DIR = "..."  (default: ~\bin\kestrel)
 $ErrorActionPreference = "Stop"
 
-$Repo = "daemonizer/kestrel"
+$Repo = "d43m0n1z3r/kestrel"
 $BinName = "kestrel.exe"
 
 function Say($m) { Write-Host $m }
