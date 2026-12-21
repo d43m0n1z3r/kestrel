@@ -1,0 +1,52 @@
+# Kestrel - Git Ignore
+
+## System Files
+*.swp
+*~
+.DS_Store
+*.log
+.vscode/
+.idea/
+*.pyc
+__pycache__/
+*.egg-info/
+
+## Test Artifacts
+target/
+*.exe
+*.deb
+*.rpm
+*.dso
+*.so
+*.dylib
+*.a
+
+## IDE
+.vscode/
+.idea/
+*.iml
+*.ipynb_checkpoints
+
+## Build
+build/
+target/
+
+## Logs
+*.log
+*.tmp
+*.cache
+
+## Editor
+*.swp
+*~
+*.swo
+
+## OS Files
+.DS_Store
+Thumbs.db
+
+## Runtime artifacts
+*.sqlite3
+*.pid
+nohup.out
+/tmp/
