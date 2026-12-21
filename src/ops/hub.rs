@@ -630,36 +630,64 @@ fn score_tag(model: &str, tag: &TagInfo, host: &HostInfo) -> Suggestion {
     }
 }
 
-/// Evaluate the catalog's top `limit` models against this machine: fetch each
-/// model page (cached), score every tag, keep the best tag per model, rank.
-/// Ollama-catalog only — HF repos are scored when browsed, not batch-enumerated.
+/// Evaluate catalog entries against this machine: fetch each model page or
+/// HF file tree (cached), score every tag/gguf, keep the best per model,
+/// rank. Both ollama and huggingface entries participate.
 pub async fn evaluate_suggestions(
-    names: &[String],
+    entries: &[HubEntry],
     host: &HostInfo,
-    limit: usize,
+    limit_per_source: usize,
 ) -> KestrelResult<SuggestReport> {
     let mut items: Vec<Suggestion> = Vec::new();
-    for name in names.iter().filter(|n| !n.contains('/')).take(limit) {
-        if let Ok(page) = model_page_cached(name).await {
-            let mut best: Option<Suggestion> = None;
-            for tag in &page.tags {
-                if tag.size_bytes < 200 * 1024 * 1024 {
-                    continue; // skip sub-0.2GB toy variants
-                }
-                let s = score_tag(name, tag, host);
-                if s.fit == Fit::No {
-                    continue;
-                }
-                if best.as_ref().map(|b| s.score > b.score).unwrap_or(true) {
-                    best = Some(s);
+    let mut ollama_taken = 0usize;
+    let mut hf_taken = 0usize;
+    for entry in entries {
+        let (taken, limit) = match entry.source {
+            Source::Ollama => (&mut ollama_taken, limit_per_source),
+            Source::HuggingFace => (&mut hf_taken, 40),
+        };
+        if *taken >= limit {
+            continue;
+        }
+        *taken += 1;
+        match entry.source {
+            Source::Ollama => {
+                if let Ok(page) = model_page_cached(&entry.name).await {
+                    for tag in &page.tags {
+                        if tag.size_bytes < 200 * 1024 * 1024 {
+                            continue; // skip sub-0.2GB toy variants
+                        }
+                        let s = score_tag(&entry.name, tag, host);
+                        if s.fit != Fit::No {
+                            items.push(s);
+                        }
+                    }
                 }
             }
-            if let Some(s) = best {
-                items.push(s);
+            Source::HuggingFace => {
+                if let Ok(files) = hf_files_cached(&entry.name).await {
+                    for f in &files {
+                        // Skip toy variants and repo-dump monsters (>80 GB).
+                        if f.size_bytes < 200 * 1024 * 1024
+                            || f.size_bytes > 80_000_000_000
+                        {
+                            continue;
+                        }
+                        let s = score_tag(&entry.name, f, host);
+                        if s.fit != Fit::No {
+                            items.push(s);
+                        }
+                    }
+                }
             }
         }
     }
+    // Keep the best candidate per model family (ollama tags + HF files alike).
     items.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    let mut seen = std::collections::HashSet::new();
+    items.retain(|s| {
+        seen.insert(s.model.split(':').next().unwrap_or(&s.model).to_string())
+    });
     items.truncate(15);
     let machine = if let Some(g) = host.gpus.first() {
         format!(

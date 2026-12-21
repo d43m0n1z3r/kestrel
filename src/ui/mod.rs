@@ -570,13 +570,47 @@ async fn event_loop(
                             };
                             match crate::ops::hub::search_cached(&query, source).await {
                                 Ok(cat) => {
-                                    let mut v = view.lock().unwrap();
-                                    v.hub_models = Some(cat);
-                                    v.hub_selected = 0;
-                                    v.hub_window = 0;
-                                    v.hub_page = None;
-                                    v.hub_tag_selected = 0;
-                                    v.hub_loading = false;
+                                    let first = {
+                                        let mut v = view.lock().unwrap();
+                                        v.hub_models = Some(cat);
+                                        v.hub_selected = 0;
+                                        v.hub_window = 0;
+                                        v.hub_page = None;
+                                        v.hf_files = None;
+                                        v.hub_tag_selected = 0;
+                                        v.hub_side = HubSide::List;
+                                        render::display_hub(&v)
+                                            .first()
+                                            .map(|e| e.name.clone())
+                                    };
+                                    view.lock().unwrap().hub_loading = false;
+                                    // Prime the details for the first entry so
+                                    // → /tags work right after a source switch.
+                                    if let Some(name) = first {
+                                        let view2 = view.clone();
+                                        let _ = tokio::spawn(async move {
+                                            match source {
+                                                crate::ops::hub::Source::Ollama => {
+                                                    if let Ok(page) =
+                                                        crate::ops::hub::model_page_cached(&name)
+                                                            .await
+                                                    {
+                                                        let mut v = view2.lock().unwrap();
+                                                        v.hub_page = Some((name, page));
+                                                    }
+                                                }
+                                                crate::ops::hub::Source::HuggingFace => {
+                                                    if let Ok(files) =
+                                                        crate::ops::hub::hf_files_cached(&name)
+                                                            .await
+                                                    {
+                                                        let mut v = view2.lock().unwrap();
+                                                        v.hf_files = Some((name, files));
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    }
                                 }
                                 Err(e) => {
                                     let mut v = view.lock().unwrap();
@@ -671,20 +705,32 @@ async fn event_loop(
                             .map(|s| s.host.clone())
                             .unwrap_or_default();
                         tokio::spawn(async move {
-                            let names: Vec<String> = {
-                                let v = view.lock().unwrap();
-                                v.hub_models
-                                    .as_ref()
-                                    .map(|c| c.entries.iter().take(24).map(|e| e.name.clone()).collect())
-                                    .unwrap_or_default()
-                            };
-                            if names.is_empty() {
+                            // Both sources participate: merge the ollama and
+                            // HF catalogs (cached — instant if already fetched).
+                            let mut entries: Vec<crate::ops::hub::HubEntry> = Vec::new();
+                            if let Ok(cat) = crate::ops::hub::search_cached(
+                                "",
+                                crate::ops::hub::Source::Ollama,
+                            )
+                            .await
+                            {
+                                entries.extend(cat.entries);
+                            }
+                            if let Ok(cat) = crate::ops::hub::search_cached(
+                                "",
+                                crate::ops::hub::Source::HuggingFace,
+                            )
+                            .await
+                            {
+                                entries.extend(cat.entries);
+                            }
+                            if entries.is_empty() {
                                 let mut v = view.lock().unwrap();
                                 v.hub_suggest_loading = false;
-                                v.flash_err("hub suggestions: fetch the catalog first (r)");
+                                v.flash_err("hub suggestions: offline — no catalog available");
                                 return;
                             }
-                            match crate::ops::hub::evaluate_suggestions(&names, &host, 24).await {
+                            match crate::ops::hub::evaluate_suggestions(&entries, &host, 16).await {
                                 Ok(report) => {
                                     let mut v = view.lock().unwrap();
                                     v.hub_suggest = Some(report);
@@ -968,9 +1014,13 @@ fn handle_key(
             }
             Action::None
         }
-        // Hub: → focuses the tag list, ← returns to the model list.
+        // Hub: → focuses the tag/file list, ← returns to the model list.
         K::Right if hub_focus => {
-            if view.hub_page.is_some() {
+            let has_details = match view.hub_source {
+                crate::ops::hub::Source::Ollama => view.hub_page.is_some(),
+                crate::ops::hub::Source::HuggingFace => view.hf_files.is_some(),
+            };
+            if has_details {
                 view.hub_side = HubSide::Tags;
             } else {
                 view.flash_err("hub: press ⏎ first to fetch tag variants");
@@ -1455,6 +1505,28 @@ fn hub_move_selection(view: &mut ViewState, delta: i64) {
     view.hub_selected = new;
 }
 
+/// Wheel on the For-You list: scroll the content, highlight holds its
+/// screen position (same semantics as the browse list).
+fn sug_scroll(view: &mut ViewState, delta: i64) {
+    let len = view
+        .hub_suggest
+        .as_ref()
+        .map(|r| r.items.len())
+        .unwrap_or(0);
+    if len == 0 {
+        return;
+    }
+    let vis = hub_visible_rows().max(1);
+    let max_window = len.saturating_sub(vis);
+    view.sug_window = (view.sug_window as i64 + delta).clamp(0, max_window as i64) as usize;
+    if view.sug_selected < view.sug_window {
+        view.sug_selected = view.sug_window;
+    }
+    if view.sug_selected >= view.sug_window + vis {
+        view.sug_selected = view.sug_window + vis - 1;
+    }
+}
+
 /// Wheel on the Hub list: scroll the CONTENT; the highlight keeps its screen
 /// position (like a web page with a sticky cursor) — it only moves when it
 /// would fall out of view. This kills the old asymmetry where scrolling up
@@ -1553,10 +1625,28 @@ fn handle_mouse(
                 view.focus = Focus::Tabs;
                 view.tab = 5;
                 if scroll {
-                    hub_scroll(&mut view, delta);
-                    return hub_maybe_fetch_tags(&view).unwrap_or(Action::None);
+                    if view.hub_mode == HubMode::Suggest {
+                        sug_scroll(&mut view, delta);
+                    } else {
+                        hub_scroll(&mut view, delta);
+                        return hub_maybe_fetch_tags(&view).unwrap_or(Action::None);
+                    }
+                    return Action::None;
                 }
                 if let Some(idx) = clicked_row(r) {
+                    if view.hub_mode == HubMode::Suggest {
+                        // For-You: clicks move the suggestion selection.
+                        if idx < view
+                            .hub_suggest
+                            .as_ref()
+                            .map(|rep| rep.items.len())
+                            .unwrap_or(0)
+                        {
+                            view.sug_selected = idx;
+                            view.hub_side = HubSide::List;
+                        }
+                        return Action::None;
+                    }
                     // geometry offset == hub_window: clicked_row already
                     // yields the absolute entry index.
                     if idx < render::display_hub(&view).len() {

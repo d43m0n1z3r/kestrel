@@ -1464,17 +1464,14 @@ fn draw_hub_tab(
     theme: &Theme,
     view: &super::ViewState,
 ) {
+    let src_tag = match view.hub_source {
+        crate::ops::hub::Source::Ollama => "[o] ollama ◄ · [h] hf",
+        crate::ops::hub::Source::HuggingFace => "[o] ollama · [h] hf ◄",
+    };
     let title = if view.hub_mode == super::HubMode::Suggest {
-        " Hub · [b]rowse · [f]or you ◄ · e re-evaluate ".to_string()
+        format!(" Hub · [b]rowse · [f]or you ◄ · e re-evaluate · {src_tag} ")
     } else {
-        match view.hub_source {
-            crate::ops::hub::Source::Ollama => {
-                " Hub · [b]rowse ◄ · [f]or you · [o] ollama ◄ · [h] hf ".to_string()
-            }
-            crate::ops::hub::Source::HuggingFace => {
-                " Hub · [b]rowse ◄ · [f]or you · [o] ollama · [h] hf ◄ ".to_string()
-            }
-        }
+        format!(" Hub · [b]rowse ◄ · [f]or you · {src_tag} ")
     };
     let status = if view.hub_loading || view.hub_suggest_loading {
         " · fetching…"

@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 ## [0.1.0] — 2026-12-23
 
+### UX round 19 — hub fixes: For-You clicks, HF in suggestions, HF arrows
+
+- **Clicks now select in For You** — the mouse handler moved the hidden
+  browse selection instead of the suggestion selection; browse and For-You
+  both select what you click.
+- **For You includes Hugging Face**: the evaluation merges both catalogs
+  (ollama + HF, cached) instead of only the tab you were on; HF repos
+  contribute their gguf files (0.2–80 GB band, best candidate per family).
+  Verified: `audio-cpp/audio.cpp-gguf`, `SC117/Qwen3.8-Flash-Next`,
+  `turintech/gemma-4-E2B-it` now scored alongside ollama models.
+- **→/← works on HF**: the arrow checked the ollama page cache, which is
+  always empty on HF — it now checks the source's own details (file tree).
+  Switching source also auto-primes the first entry's details, so → works
+  without a ⏎. Title shows the active source in both sub-modes.
+
 ### UX round 18 — Hugging Face in the Hub
 
 - **Second Hub source: Hugging Face** (`h` toggles, `o` back to ollama).
