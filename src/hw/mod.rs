@@ -1,0 +1,162 @@
+//! Hardware telemetry — `HardwareCollector` trait + platform dispatch
+//! (`SPEC.md` §6.C). Linux primary; macOS/Windows compile-safe.
+
+pub mod fit;
+#[cfg(target_os = "linux")]
+pub mod linux;
+#[cfg(target_os = "macos")]
+pub mod macos;
+#[cfg(target_os = "windows")]
+pub mod windows;
+
+use crate::error::KestrelResult;
+use crate::model::{Gpu, HostInfo};
+use std::collections::BTreeMap;
+
+/// Per-process memory attribution used to map VRAM/RSS to `LoadedInstance` PIDs.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct PidMemory {
+    /// pid -> RSS bytes
+    pub rss: BTreeMap<u32, u64>,
+    /// pid -> per-GPU VRAM bytes (gpu index -> bytes)
+    pub vram: BTreeMap<u32, BTreeMap<u32, u64>>,
+}
+
+/// Snapshot everything needed by `kestrel hw` and the TUI header bar.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct HardwareSnapshot {
+    pub host: HostInfo,
+    /// GPU memory held by processes kestrel cannot map to any LoadedInstance.
+    pub unattributed_vram_bytes: u64,
+    pub pid_memory: PidMemory,
+    /// mount point -> free bytes
+    pub disk_free: BTreeMap<String, u64>,
+}
+
+#[async_trait::async_trait]
+pub trait HardwareCollector: Send + Sync {
+    async fn collect(&self) -> KestrelResult<HardwareSnapshot>;
+
+    /// Fast path for `status` / `ls` / `providers` / TUI ticks: skip the
+    /// expensive extras (mount statvfs, per-PID RSS walks). Default = full
+    /// collect; Linux overrides it.
+    async fn collect_lean(&self) -> KestrelResult<HardwareSnapshot> {
+        self.collect().await
+    }
+}
+
+/// Platform-appropriate collector (NVML is runtime-loaded: missing drivers
+/// degrade to CPU/RAM/disk telemetry, never crash startup).
+pub fn collector() -> Box<dyn HardwareCollector> {
+    #[cfg(target_os = "linux")]
+    {
+        Box::new(linux::LinuxCollector::new())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(macos::MacosCollector::new())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Box::new(windows::WindowsCollector::new())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        Box::new(NullCollector)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+struct NullCollector;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[async_trait::async_trait]
+impl HardwareCollector for NullCollector {
+    async fn collect(&self) -> KestrelResult<HardwareSnapshot> {
+        Ok(HardwareSnapshot::default())
+    }
+}
+
+/// Shared helper: collect system RAM via sysinfo (all platforms).
+pub fn ram_snapshot() -> (u64, u64) {
+    use sysinfo::System;
+    let mut sys = System::new();
+    sys.refresh_memory();
+    (sys.used_memory(), sys.total_memory())
+}
+
+/// Shared helper: whole-system CPU utilization (0..=100).
+///
+/// sysinfo needs two refreshes spread over time for a real delta; a
+/// process-global `System` accumulates that between calls, so the first
+/// reading is 0 and subsequent ticks converge on the true value.
+pub fn cpu_usage() -> f32 {
+    use std::sync::Mutex;
+    static SYS: Mutex<Option<sysinfo::System>> = Mutex::new(None);
+    let Ok(mut guard) = SYS.lock() else { return 0.0 };
+    let sys = guard.get_or_insert_with(sysinfo::System::new);
+    sys.refresh_cpu_usage();
+    sys.global_cpu_usage()
+}
+
+/// Shared helper: NVML optional init → GPUs (empty vec when no NVIDIA driver).
+///
+/// The NVML handle is cached process-wide (`Mutex<Option<Nvml>>`): init costs
+/// ~20 ms per call, which at a 1 s TUI tick is 2% CPU by itself. First call
+/// initializes; later calls reuse. Missing drivers = `None` forever.
+fn with_nvml<T>(f: impl FnOnce(&nvml_wrapper::Nvml) -> Option<T>) -> Option<T> {
+    use std::sync::Mutex;
+    static NVML: Mutex<Option<Result<nvml_wrapper::Nvml, ()>>> = Mutex::new(None);
+    let mut guard = NVML.lock().ok()?;
+    if guard.is_none() {
+        *guard = Some(match nvml_wrapper::Nvml::init() {
+            Ok(n) => Ok(n),
+            // Missing NVIDIA drivers = graceful fallback, never a crash.
+            Err(_) => Err(()),
+        });
+    }
+    match guard.as_ref().unwrap() {
+        Ok(nvml) => f(nvml),
+        Err(_) => None,
+    }
+}
+
+pub fn nvml_gpus() -> Vec<Gpu> {
+    nvml_gpus_impl(true)
+}
+
+/// Lean variant: name + memory only (skips temperature/power NVML round-trips).
+/// Used by the fast `collect_lean` path (status/ls/TUI ticks).
+pub fn nvml_gpus_lean() -> Vec<Gpu> {
+    nvml_gpus_impl(false)
+}
+
+fn nvml_gpus_impl(full: bool) -> Vec<Gpu> {
+    with_nvml(|nvml| {
+        let count = nvml.device_count().ok()?;
+        let gpus: Vec<Gpu> = (0..count)
+            .filter_map(|i| {
+                let dev = nvml.device_by_index(i).ok()?;
+                let mem = dev.memory_info().ok()?;
+                Some(Gpu {
+                    index: i as u32,
+                    name: dev.name().unwrap_or_default(),
+                    vram_used_bytes: mem.used,
+                    vram_total_bytes: mem.total,
+                    temperature_c: if full {
+                        dev.temperature(nvml_wrapper::enum_wrappers::device::TemperatureSensor::Gpu).ok().map(|t| t as u32)
+                    } else {
+                        None
+                    },
+                    power_watts: if full {
+                        dev.power_usage().ok().map(|mw| mw / 1000)
+                    } else {
+                        None
+                    },
+                })
+            })
+            .collect();
+        Some(gpus)
+    })
+    .unwrap_or_default()
+}
