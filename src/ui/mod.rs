@@ -338,7 +338,10 @@ async fn event_loop(
         tokio::select! {
             Some(input) = input_rx.recv() => {
                 let action = match input {
-                    InputEvent::Key(key) => handle_key(view, data, key),
+                    InputEvent::Key(key) => {
+                        log_key_event(&key);
+                        handle_key(view, data, key)
+                    }
                     InputEvent::Mouse(x, y, kind) => handle_mouse(view, data, x, y, kind),
                 };
                 match action {
@@ -673,13 +676,12 @@ fn handle_key(
                 }
                 Action::None
             }
-            K::Backspace => {
+            K::Backspace | K::Delete => {
                 if let Some(p) = view.password.as_mut() {
                     p.buffer.pop();
                 }
                 Action::None
-            }
-            K::Enter => match view.password.take() {
+            }            K::Enter => match view.password.take() {
                 Some(p) => Action::ServiceSudo {
                     provider: p.provider,
                     verb: p.verb,
@@ -712,7 +714,9 @@ fn handle_key(
                 view.hub_input = view.hub_search.clone();
                 Action::None
             }
-            K::Backspace => {
+            // Some terminals send Backspace as the Delete sequence (CSI 3~);
+            // in a single-line append-only input they are interchangeable.
+            K::Backspace | K::Delete => {
                 view.hub_input.pop();
                 Action::None
             }
@@ -744,7 +748,7 @@ fn handle_key(
                 view.filtering = false;
                 Action::None
             }
-            K::Backspace => {
+            K::Backspace | K::Delete => {
                 view.filter.pop();
                 Action::None
             }
@@ -1147,6 +1151,19 @@ fn handle_key(
 
 fn view_arc_lock(view: &Shared<ViewState>) -> std::sync::MutexGuard<'_, ViewState> {
     view.lock().unwrap()
+}
+
+/// Key-event diagnostics: `KESTREL_KEY_DEBUG=1 kestrel top` appends every
+/// key event to `<state dir>/keys.log` — used to identify terminal-specific
+/// encodings (e.g. a Backspace that arrives as a Delete/CSI sequence).
+fn log_key_event(key: &ratatui::crossterm::event::KeyEvent) {
+    if std::env::var_os("KESTREL_KEY_DEBUG").is_none() {
+        return;
+    }
+    crate::ops::logs::log_event(
+        "key",
+        &format!("{:?} code={:?} mods={:?}", key.kind, key.code, key.modifiers),
+    );
 }
 
 /// Name of the currently selected Hub entry (None when the list is empty).

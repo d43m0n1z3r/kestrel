@@ -6,13 +6,18 @@ All notable changes to this project will be documented in this file.
 
 ### UX round 15 — hub search box, backspace fix
 
-- **Backspace typed `h` in the filter** (observed): terminals that send
-  Backspace as Ctrl+H (0x08) leak the modifier chord into the char handler.
-  Fix, in two steps: modifier chords are ignored outright (Ctrl+C still
-  quits), and — since crossterm reports that same 0x08 byte as
-  `Backspace + CONTROL` — the chord is stripped for Backspace so it works in
-  the `/` filter and the Hub `\` search box on both terminal flavors.
-  Verified: `qwen`+2×Backspace → `qwe`, `llama`+Backspace → `llam`.
+- **Backspace in text inputs worked on some terminals only** (observed:
+  fine in VS Code, dead in the user's standalone terminal unless Ctrl was
+  held). Three Backspace flavors now all work in the `/` filter, Hub `\`
+  search and the sudo password box: plain `0x7f`, `0x08` (arrives as
+  Backspace+CONTROL — the earlier `h`-typing bug), and `CSI 3~` (the Delete
+  sequence — terminals with "backspace sends delete" configured; crossterm
+  reports it as `Delete`, now treated as backspace inside single-line
+  inputs). Verified live by injecting the Delete sequence: `abc`+Del →
+  `ab` in both inputs.
+- **`KESTREL_KEY_DEBUG=1 kestrel top`** appends every key event to
+  `~/.local/state/kestrel/keys.log` — the diagnostic path if a terminal
+  ever sends yet another encoding.
 - **Hub has its own search box (`\`)**: a visible `\ search: …▏` line inside
   the Hub tab — Enter applies a live registry search, Esc cancels, the box
   persists showing the applied query. The global `/` filter is now only for
