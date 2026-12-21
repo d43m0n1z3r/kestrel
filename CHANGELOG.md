@@ -1,0 +1,187 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+## [0.1.0] — 2026-12-21
+
+### UX round 3 — refresh, loading from inventory, gauge boxes, repo cleanup
+
+- **`r` refresh was a no-op**: the refresher only honored notifications when
+  they happened to interrupt its cadence sleep. Reworked: a notification now
+  forces an immediate **full** (hardware + providers) refresh on the next
+  iteration — `r` and post-load/unload updates land within one tick.
+- **`l` (load) was unusable for unloaded models**: they never appear in the
+  Active list, so there was nothing to select. `l`/`u` now operate on the
+  **Inventory selection** (tab 1) too — every ollama model on disk is
+  loadable/unloadable from the TUI. Selection is per-zone (`j/k` follows the
+  focused list; Inventory rows highlight).
+- **`m` shortcut** focuses the Active Models pane directly (Tab still cycles).
+- **CPU + MEM gauges**: `HostInfo` gained `cpu_usage_pct` (process-global
+  sysinfo delta, all three platform collectors populate it). The header is now
+  a **row of three bordered gauge boxes — GPU (bar + temp/power) · CPU
+  (bar + %) · MEM (bar + used/total)** — 3 columns ≥72 cols, stacked below
+  that; a slim status strip beneath carries per-provider VRAM + throughput
+  (left) and flash/warnings (right).
+- **Repo organization**: removed 8 empty leftover scaffold directories
+  (`src/cli/`, `config/`, `daemon/`, `error/`, `main/`, `model/`, `proxy/`,
+  `reconcile/`, `tests/fixtures/mocks/`) that sat next to the real `.rs`
+  files — the actual module layout is `hw/`, `ops/`, `parsers/`, `providers/`,
+  `ui/` directories plus cohesive single-file modules (`cli.rs`, `config.rs`,
+  `daemon.rs`, `error.rs`, `model.rs`, `proxy.rs`, `reconcile.rs`).
+
+### Phase 3 — Opt-In Power Features (complete, behind `--features full`)
+
+- **`daemon start` / `stop` / `status`**: `start` spawns a **detached collector
+  child** (`kestrel __run`, hidden subcommand, `process_group(0)` — survives
+  the parent CLI exit; pidfile liveness verified against `/proc/<pid>/cmdline`
+  to defeat pid-reuse false positives). The collector samples VRAM/RAM/loaded
+  count/tok/s every `poll_interval_ms` into a bounded **SQLite ring buffer**
+  (14-day retention, WAL), detects load/unload/crash events by roster diffing,
+  and evaluates threshold alerts (`alerts.vram_high_pct`,
+  `alerts.disk_free_min_gb`) with crossing-deduplication + best-effort
+  `notify-send`. `stop` SIGTERMs via pidfile. Verified live: samples accrue,
+  load events recorded, clean stop.
+- **`proxy start [--port] [--ttl]`**: axum router bound to **127.0.0.1 only**.
+  `POST /v1/chat/completions` forwards by model name to whichever provider
+  serves it; `POST /v1/messages` routes only to Anthropic-dialect providers
+  (honest `NOT_IMPLEMENTED` otherwise); `GET /v1/models` aggregates;
+  `GET /stats` exposes per-model request/latency/error telemetry persisted to
+  `proxy.sqlite3`. **Auto-wake on demand**: an unrouted ollama model is warmed
+  via `/api/generate` before forwarding (verified: request for an unloaded
+  model took 2.2 s including wake, second request fast). **Idle TTL eviction**:
+  ollama models idle beyond `--ttl` are evicted (`keep_alive: 0`, verified with
+  a 20 s TTL) and transparently re-wake on the next request.
+
+### Premium TUI pass (dogfooding round 2 — lag, dead shortcuts, layout)
+
+- **Input latency**: keys were polled once per data tick (up to 1 s delay).
+  Now a dedicated input thread forwards keycodes instantly; renders happen per
+  keypress, per data update, and on a 250 ms heartbeat. **Key→screen < 50 ms**.
+- **Render blocking**: the render path awaited a full provider scan every
+  tick. Scans now run in a background refresher task and publish snapshots
+  over a channel — the UI paints the last known state immediately.
+- **Idle CPU: 5–8% → 1%** (SPEC target): NVML handle cached process-wide
+  (init was ~20 ms/tick), hardware on the fast tick, provider API probes on a
+  3× slower cadence (SPEC §6.B polling discipline), merged into one snapshot.
+- **All SPEC footer shortcuts now work**: `j/k/↑/↓/g/G` selection with
+  auto-scroll, `s` sort cycle (name/vram/tok/s), `⏎` detail drawer
+  (right-hand panel: model, provider, state, vram, ctx, kv, slots, ttl, pid,
+  endpoint, integrity + `l/u/c` hints), `l` load / `u` unload / `E` free via
+  background tasks with colored flash feedback, `p` ping summary,
+  `c` copy (OSC 52 clipboard, zero deps), `r` refresh, `1-5` tabs, `Tab`
+  focus, `/` live filter with cursor.
+- **Visual polish**: selection rows highlighted, bold column headers, sort
+  indicator in the table title, filter cursor (`/nan▏`), drawer with per-field
+  layout, flash messages in header + footer, honest "nothing selected" state.
+- **Phantom llama-servers killed**: any loopback service answering `/health`
+  200 was reported as a model server — now `/props` must expose model
+  identity, and the provider breakdown resolves port-suffixed ids
+  (`llama_cpp:8098` → `llama.cpp`) and shows human names (`Ternary-Bonsai-2-4B`,
+  not `path:/usr/share/...`).
+
+### Dogfooding round (installed-binary walkthrough — 9 bugs found & fixed)
+
+1. **`--jsonl` printed pretty JSON** → now one compact record per line
+   (snapshot for `status`; per-model / per-provider streams for `ls` /
+   `providers`).
+2. **`--csv` was silently ignored** → real CSV everywhere: `status` emits
+   `(section, key, value)` rows; `ls` uses the CSV model table;
+   `providers --csv` is a full provider matrix.
+3. **`ls` filters were parsed but ignored** → wired: `--provider`, `--state`
+   (loaded/disk/orphan/corrupt/duplicate), `--format`, `--quant`, `--modality`,
+   `--capability`, `--min-size`, `--max-vram`, `--unused-days`, `--group-by
+   provider|family|quant` with size rollups, `--unique`/`--all-refs`.
+4. **`pull qwen2.5:0.5b` misparsed as provider `qwen2.5`** (first-colon split)
+   → only `ollama:` / `hf:` prefixes are routes; bare tags go to ollama.
+5. **`free` claimed reclaimed VRAM but evicted 0 models** — the eviction loop
+   depended on `LoadedInstance.endpoint_url`, which Ollama instances don't
+   carry. Now drives off `GET /api/ps` directly; `free --keep` spares correctly
+   (verified: kept model stays Ready).
+6. **`Free` dispatch ignored `free_reclaim(keep)`** — called `unload_all()`
+   without the spare list. Wired through.
+7. **`daemon` was an empty stub** (blank db path, fake "started") → now real:
+   `start` creates the SQLite ring buffer (`samples` + `events` schema) and
+   writes an initial hardware sample; `status` reports path/sample
+   count/retention; 14-day trim on insert.
+8. **Ollama assets had `quant: -` and anonymous canonical ids** →
+   `details.quantization_level` + `details.family` from `/api/tags` now fill
+   quantization, family, and a complete canonical id (`gguf:qwen2:Q4_K_M:…`).
+9. **llama.cpp disk assets had no provider refs** → tagged
+   `llama_cpp:<port>` so `--group-by provider` attributes them.
+
+### Phase 1 — Read-Only Truth (complete)
+
+- **Canonical schemas** (`model.rs`): `Provider` / `ModelAsset` / `LoadedInstance` /
+  `Snapshot` with `schema_version: "1.0"` JSON envelopes, capability bitflags,
+  reconciliation-ready ids.
+- **Zero-load parsers** (`parsers/`): GGUF binary header parser (magic/version/KV
+  metadata, bounded arrays — 100k+ tokenizer vocabs no longer stall reads),
+  safetensors JSON header + `config.json` quantization detection (AWQ/GPTQ/FP8/EXL2),
+  companion linking (mmproj / LoRA / tokenizer / shards).
+- **Provider adapters** (`providers/`): Ollama (`/api/tags`, `/api/ps`, offline
+  manifest scan, digest→hash reconciliation), LM Studio (v1→v0 fallback, disk
+  layout), llama.cpp (`/health` 503→loading, `/props`, `/slots`, `/proc` cmdline
+  + listening-port discovery, config-ports-first probing), vLLM + SGLang
+  (Prometheus metrics, auth states), HF Hub cache (env-precedence resolver,
+  symlink/Xet handling, unique-byte attribution), LocalAI, Jan, GPT4All, raw
+  dirs, custom TOML/exec adapters.
+- **Reconciliation engine**: 5-tier ranked matching (digest → path → provider
+  ref → alias → unmapped-external), no ghost duplicates.
+- **Hardware** (`hw/`): NVML (runtime-loaded, driverless-safe), per-PID VRAM/RSS
+  attribution, unattributed-VRAM accounting, mount free-space; lean fast path
+  for status/TUI ticks; compile-safe macOS/Windows stubs.
+- **Fit calculator** (`hw/fit.rs`): KV-cache math (f16/q8_0/q4_0), layer
+  estimation, partial-offload `-ngl` recommendation, OOM verdicts, max safe ctx.
+- **CLI surface**: full SPEC §8 command tree, `--table/--json/--jsonl/--csv/
+  --compact`, deterministic exit codes 0–5, dynamic shell completions,
+  SIGPIPE-safe piping.
+- **TUI** (`ui/`): 3-zone adaptive layout (80×24 floor), segmented VRAM bars,
+  braille sparklines, status pills, NO_COLOR/256-color fallbacks, panic-safe
+  terminal restore.
+- **Ops**: 2-stage BLAKE3 dedupe (sampled → confirm), disk breakdown, staleness,
+  doctor audit (0.0.0.0 exposure, env conflicts, stale PIDs, broken symlinks),
+  bench (TTFT/tok/s percentiles), snippets (env/curl/python), log classification.
+
+### Phase 2 — Control, Hygiene & Benchmarks (complete)
+
+- **Lib target** (`src/lib.rs`): binary is a thin dispatch layer; everything
+  usable from `use kestrel::…` (also kills the binary-only dead-code warnings
+  and replaces the tests' `#[path]` preambles with normal imports).
+- **Lifecycle** (`load`/`unload`/`free`): Ollama `/api/generate` keep_alive
+  control, TTL parsing (`15m`/`2h`/`1d`), `options.num_ctx`, load-OOM mapped to
+  exit **5** from the server error body, `free` with `--keep` + VRAM/elapsed
+  reclaim line, `UnsupportedByProvider` for non-ollama routes (SPEC §5).
+- **`pull ollama:<tag>`**: streaming NDJSON progress with percentage; no
+  whole-request timeout (multi-GB pulls legitimately run for minutes).
+- **Storage hygiene**: `disk` breakdown, `dedupe` 2-stage BLAKE3 with
+  `--link --yes` hardlink apply (cross-device skip, managed-blob-store refusal:
+  Ollama blobs/manifests + HF cache), `rm` with real reclaimed bytes
+  (shared-blob aware) and provider-level `DELETE /api/delete`. Preview is the
+  default; `--yes` is the confirmation.
+- **`ping`**: positional provider filter, per-instance state matrix
+  (ready/loading/auth), exit 0/3/4 per SPEC.
+- **`bench` + `compare`**: 3-pass streaming TTFT/tok/s suite against any live
+  OpenAI-dialect endpoint, JSON baselines under `~/.config/kestrel/bench/`,
+  `compare` matrix resolving metadata from file paths OR provider disk truth.
+- **`logs`**: real journald capture (`journalctl -u ollama`), file fallbacks,
+  OOM/CUDA/NaN/error classification, `-f` follow for the ollama unit.
+- **`env` / `snippet`**: model resolution across live instances (Ollama tag
+  extraction from instance ids), curl/Python/env snippets, key material never
+  printed.
+- **`profile apply/list`** and **`import`** validation wired; **`daemon` /
+  `proxy`** subcommands print real status behind `--features full`.
+
+### Phase 2/3 — Control plane & opt-in features (superseded by the section above)
+
+### Performance (measured, this machine)
+
+- `status --compact` warm: **36–66 ms** (SPEC target `< 50 ms`; dominated by
+  NVML init variance and slow upstream LocalAI responses).
+- `inspect` on a big-vocab GGUF: **10 ms** (was 55 ms before bounded-array fix).
+- Release binary: 6.8 MB, no OpenSSL linkage.
+- Concurrent provider scans via `JoinSet`; `KESTREL_TIMING=1` phase profiling.
+
+### Verification
+
+- **307 tests, 0 failures** (171 unit + 46 CLI integration + 90 provider mock
+  contract tests incl. dependency-free mock HTTP servers).
