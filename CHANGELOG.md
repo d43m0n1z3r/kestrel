@@ -4,6 +4,24 @@ All notable changes to this project will be documented in this file.
 
 ## [0.1.0] — 2026-12-21
 
+### UX round 7 — honest load failures
+
+- **Loading onto an occupied port silently died**: with 9931 held by a running
+  server and 8080 by another service, the port picker's final fallback returned
+  9931 anyway → the spawned llama-server hit "couldn't bind HTTP server
+  socket" and exited instantly, while kestrel still flashed "started … warming
+  up" (observed live: two 4b attempts against a running 9b = two zombies, zero
+  rows, "nothing happens"). The picker now bind-tests candidates and falls
+  back to an OS-assigned ephemeral port — it can no longer hand out a busy
+  port.
+- **Dead spawns are reported honestly**: the load path waits ~1.2 s and checks
+  the child; an immediate exit becomes a real error containing the last
+  `E srv` line from the captured server log (e.g. the bind failure) instead of
+  a fake success. Deaths are logged to the event log too.
+- **RAM-pressure note**: loading when other llama.cpp instances are already
+  running appends "note: N llama.cpp instance(s) already running — expect RAM
+  pressure" to the success message.
+
 ### UX round 6 — phantom rows, duplicate assets, always-on logs
 
 - **Phantom `sha256-…` llama.cpp rows eliminated (root cause found)**: ollama's

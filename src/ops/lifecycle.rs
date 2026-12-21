@@ -452,8 +452,12 @@ fn which_llama_server() -> Result<std::path::PathBuf, ()> {
     Err(())
 }
 
-/// Pick a listening port NOT already bound (config ports first, then 9931+).
-async fn pick_llama_port(cfg: &Config) -> u16 {
+/// Pick a port for a new llama-server: configured ports first, then 9931,
+/// then a genuinely free ephemeral port. Never returns a busy port (observed
+/// live: with 9931 held by a running server and 8080 by another service, the
+/// old fallback spawned onto 9931 → bind error → instant death that surfaced
+/// as "nothing happens").
+async fn pick_llama_port(cfg: &Config) -> KestrelResult<u16> {
     let configured = cfg
         .providers
         .get("llama_cpp")
@@ -465,12 +469,35 @@ async fn pick_llama_port(cfg: &Config) -> u16 {
             .into_iter()
             .map(|(_, port)| port)
             .collect();
-    for port in configured.iter().chain(std::iter::once(&9931)) {
-        if !busy.contains(port) {
-            return *port;
+    for port in configured.iter().copied().chain(std::iter::once(9931)) {
+        if !busy.contains(&port) && free_to_bind(port) {
+            return Ok(port);
         }
     }
-    9931
+    // All candidates busy: let the OS hand out a free ephemeral port. The
+    // instance is still discovered afterwards (listening-port scan).
+    if let Ok(l) = std::net::TcpListener::bind(("127.0.0.1", 0)) {
+        if let Ok(addr) = l.local_addr() {
+            return Ok(addr.port());
+        }
+    }
+    Err(KestrelError::Runtime(
+        "no free port for llama-server (all configured ports busy)".into(),
+    ))
+}
+
+/// Authoritative busy check: a test bind beats any /proc snapshot (ports can
+/// be taken between a scan and the spawn).
+fn free_to_bind(port: u16) -> bool {
+    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+
+/// Last error line of a captured llama-server log — why a spawn died.
+fn server_error_reason(log: &str) -> Option<String> {
+    log.lines()
+        .rev()
+        .find(|l| l.contains("E srv") || l.contains("E cmn") || l.contains("error"))
+        .map(|l| l.trim().to_string())
 }
 
 /// `load` for llama.cpp: spawn a detached `llama-server -m <path>` on a free
@@ -484,6 +511,7 @@ async fn llama_cpp_load(cfg: &Config, model_path: &str, ctx: Option<u64>) -> Kes
         )));
     }
     // Already loaded?
+    let mut others = 0usize;
     for adapter in registry(cfg) {
         let scan = match adapter.scan().await {
             Ok(s) => s,
@@ -497,6 +525,9 @@ async fn llama_cpp_load(cfg: &Config, model_path: &str, ctx: Option<u64>) -> Kes
                     inst.pid.unwrap_or(0)
                 ));
             }
+            if inst.provider_id.starts_with("llama_cpp") {
+                others += 1;
+            }
         }
     }
     let Some(exe) = find_llama_server() else {
@@ -505,7 +536,7 @@ async fn llama_cpp_load(cfg: &Config, model_path: &str, ctx: Option<u64>) -> Kes
                 .into(),
         ));
     };
-    let port = pick_llama_port(cfg).await;
+    let port = pick_llama_port(cfg).await?;
     let mut cmd = std::process::Command::new(&exe);
     cmd.arg("-m").arg(model_path).arg("--port").arg(port.to_string());
     if let Some(ctx) = ctx {
@@ -544,15 +575,46 @@ async fn llama_cpp_load(cfg: &Config, model_path: &str, ctx: Option<u64>) -> Kes
         use std::os::unix::process::CommandExt as _;
         cmd.process_group(0); // detached: survives the CLI exit, like ollama models
     }
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| KestrelError::Runtime(format!("spawn llama-server: {e}")))?;
+    // Liveness gate: llama-server binds its HTTP socket in well under a
+    // second — a spawn that dies (port taken in a race, bad flags) used to
+    // surface as a false "started … warming up" and then nothing. Wait
+    // briefly and tell the truth, with the reason from its captured stderr.
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    match child.try_wait() {
+        Ok(Some(status)) => {
+            let log = std::fs::read_to_string(crate::ops::logs::llama_log_path(port))
+                .unwrap_or_default();
+            let reason = server_error_reason(&log)
+                .unwrap_or_else(|| format!("see {}", crate::ops::logs::llama_log_path(port).display()));
+            crate::ops::logs::log_event(
+                "load",
+                &format!("llama_cpp `{model_path}` :{port} died ({status}): {reason}"),
+            );
+            return Err(KestrelError::Runtime(format!(
+                "llama-server exited immediately ({status}): {reason}"
+            )));
+        }
+        Ok(None) => {}
+        Err(e) => {
+            return Err(KestrelError::Runtime(format!(
+                "llama-server spawned but liveness check failed: {e}"
+            )))
+        }
+    }
     crate::ops::logs::log_event(
         "load",
         &format!("llama_cpp `{model_path}` :{port} pid {}", child.id()),
     );
+    let note = if others > 0 {
+        format!(" · note: {others} llama.cpp instance(s) already running — expect RAM pressure")
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "started llama-server pid {} · :{port} · warming up (health 503 while loading)",
+        "started llama-server pid {} · :{port} · warming up (health 503 while loading){note}",
         child.id()
     ))
 }
@@ -830,6 +892,28 @@ mod tests {
             normalize_host("http://10.0.0.9:1234"),
             "http://10.0.0.9:1234"
         );
+    }
+
+    #[test]
+    fn free_to_bind_reports_occupied_port() {
+        let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = l.local_addr().unwrap().port();
+        assert!(!free_to_bind(port), "bound port must read as occupied");
+        drop(l);
+        assert!(free_to_bind(port), "released port must bind again");
+    }
+
+    #[test]
+    fn server_error_reason_finds_last_error() {
+        let log = "\
+0.00.019 I srv  initializing ...
+0.14.481 I srv  server_on_li: listening on http://127.0.0.1:9931
+0.00.195 E srv  start: couldn't bind HTTP server socket, port: 9931
+0.00.196 E srv  server_run_i: exiting due to HTTP server error
+";
+        let reason = server_error_reason(log).unwrap();
+        assert!(reason.contains("exiting due to HTTP server error"));
+        assert!(server_error_reason("0.00 I srv all fine\n").is_none());
     }
 
 }
