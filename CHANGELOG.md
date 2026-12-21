@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 ## [0.1.0] — 2026-12-23
 
+### UX round 18 — Hugging Face in the Hub
+
+- **Second Hub source: Hugging Face** (`h` toggles, `o` back to ollama).
+  Browse is the public keyless API — GGUF repos ranked by downloads with a
+  `dl · likes` popularity line; selecting a repo fetches its file tree
+  (recursive, cached 10 min) and lists every `.gguf` with its size; `P`
+  pulls `hf.co/<repo>:<file>` through the standard ollama API (native
+  direct-GGUF pull). `/` search queries HF too.
+- **Robustness fixes surfaced by live testing**: HF repo ids contain `/` —
+  the URL encoder was percent-encoding it and HF's router answered
+  "Invalid repo name"; `/` is now path-safe. Multi-part weights
+  (`-00001-of-00003.gguf`) list per part; parse errors carry the response
+  preview instead of a bare type mismatch.
+- For-You evaluation stays ollama-catalog based (HF repos lack the
+  per-tag context/size rows it scores on).
+
 ### UX round 17 — machine suggestions, tag cards, provider column, hw cadence
 
 - **Hub · For You (`f`)**: machine-based model suggestions in a sub-tab.

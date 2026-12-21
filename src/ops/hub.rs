@@ -17,12 +17,29 @@ const SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
 const SEARCH_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 const TAGS_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    Ollama,
+    HuggingFace,
+}
+
+impl Source {
+    pub fn label(self) -> &'static str {
+        match self {
+            Source::Ollama => "ollama",
+            Source::HuggingFace => "hf",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HubEntry {
-    /// Registry name, e.g. `gemma3` (no tag).
+    /// Registry name, e.g. `gemma3` (ollama) or `author/repo` (HF).
     pub name: String,
     /// One-line description from the directory page (may be empty).
     pub desc: String,
+    pub source: Source,
 }
 
 /// One catalog page: (query it answers, entries, fetched from live registry).
@@ -107,7 +124,15 @@ fn extract_tag_hrefs(html: &str, name: &str) -> Vec<String> {
 }
 
 /// Search the live directory. Names only — details live on the model page.
-pub async fn search(query: &str) -> KestrelResult<HubCatalog> {
+/// Search the live directory. Names only — details live on the model page.
+pub async fn search(query: &str, source: Source) -> KestrelResult<HubCatalog> {
+    match source {
+        Source::Ollama => ollama_search(query).await,
+        Source::HuggingFace => hf_search(query).await,
+    }
+}
+
+async fn ollama_search(query: &str) -> KestrelResult<HubCatalog> {
     let q = query.trim();
     let url = if q.is_empty() {
         "https://ollama.com/library".to_string()
@@ -128,9 +153,125 @@ pub async fn search(query: &str) -> KestrelResult<HubCatalog> {
     let entries = names
         .into_iter()
         .take(200)
-        .map(|name| HubEntry { name, desc: String::new() })
+        .map(|name| HubEntry { name, desc: String::new(), source: Source::Ollama })
         .collect();
     Ok(HubCatalog { query: q.to_string(), entries, live: true })
+}
+
+/// Hugging Face model search (public API, no key). GGUF-carrying repos only
+/// (`filter=gguf`), ranked by downloads. Desc carries popularity.
+async fn hf_search(query: &str) -> KestrelResult<HubCatalog> {
+    let q = query.trim();
+    let mut url = "https://huggingface.co/api/models?filter=gguf&limit=50&sort=downloads&direction=-1".to_string();
+    if !q.is_empty() {
+        url.push_str(&format!("&search={}", urlencode(q)));
+    }
+    let client = reqwest::Client::builder()
+        .timeout(SEARCH_TIMEOUT)
+        .user_agent("kestrel/0.1")
+        .build()?;
+    let body = client.get(&url).send().await?.text().await?;
+    let entries = parse_hf_search(&body)?;
+    if entries.is_empty() {
+        return Err(crate::error::KestrelError::Runtime(
+            "hub: huggingface search returned no models".into(),
+        ));
+    }
+    Ok(HubCatalog { query: q.to_string(), entries, live: true })
+}
+
+pub(crate) fn parse_hf_search(body: &str) -> KestrelResult<Vec<HubEntry>> {
+    let arr: Vec<serde_json::Value> = serde_json::from_str(body)
+        .map_err(|e| crate::error::KestrelError::Runtime(format!("hf search: {e}")))?;
+    Ok(arr
+        .iter()
+        .filter_map(|m| {
+            let name = m.get("id")?.as_str()?.to_string();
+            let downloads = m.get("downloads").and_then(|d| d.as_u64()).unwrap_or(0);
+            let likes = m.get("likes").and_then(|l| l.as_u64()).unwrap_or(0);
+            Some(HubEntry {
+                name,
+                desc: format!("{} dl · {} likes", fmt_count(downloads), fmt_count(likes)),
+                source: Source::HuggingFace,
+            })
+        })
+        .collect())
+}
+
+/// 1234567 → "1.2M" (compact counts for the HF popularity blurb).
+fn fmt_count(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1e6)
+    } else if n >= 1_000 {
+        format!("{:.0}k", n as f64 / 1e3)
+    } else {
+        n.to_string()
+    }
+}
+
+/// HF repo file tree → the `.gguf` weights, as tag-like entries with sizes.
+/// `ollama pull hf.co/<repo>:<file>` consumes exactly these.
+pub async fn hf_files(repo: &str) -> KestrelResult<Vec<TagInfo>> {
+    let client = reqwest::Client::builder()
+        .timeout(SEARCH_TIMEOUT)
+        .user_agent("kestrel/0.1")
+        .build()?;
+    let url = format!(
+        "https://huggingface.co/api/models/{}/tree/main?recursive=true",
+        urlencode(repo)
+    );
+    let body = client.get(&url).send().await?.text().await?;
+    parse_hf_tree(&body, repo)
+}
+
+pub(crate) fn parse_hf_tree(body: &str, repo: &str) -> KestrelResult<Vec<TagInfo>> {
+    let v: serde_json::Value = serde_json::from_str(body)
+        .map_err(|e| crate::error::KestrelError::Runtime(format!("hf tree: {e}")))?;
+    let arr = match v {
+        serde_json::Value::Array(a) => a,
+        serde_json::Value::Object(o) => {
+            // Diagnose: HF occasionally answers objects (errors/shape changes).
+            let preview: String = body.chars().take(180).collect();
+            let err = o
+                .get("error")
+                .and_then(|e| e.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| preview);
+            return Err(crate::error::KestrelError::Runtime(format!(
+                "hf tree: unexpected response: {err}"
+            )));
+        }
+        _ => {
+            return Err(crate::error::KestrelError::Runtime(
+                "hf tree: unexpected response type".into(),
+            ))
+        }
+    };
+    let mut out: Vec<TagInfo> = Vec::new();
+    for f in &arr {
+        let path = f.get("path").and_then(|p| p.as_str()).unwrap_or("");
+        if !path.to_lowercase().ends_with(".gguf") {
+            continue;
+        }
+        // Repos split huge models into multi-part files (-00001-of-00003);
+        // `ollama pull` needs every part, so treat part N of M as the full
+        // size (each part reports its own bytes — summed they overcount, but
+        // listing per-part is the honest view).
+        let size = f
+            .get("lfs")
+            .and_then(|l| l.get("size"))
+            .and_then(|s| s.as_u64())
+            .or_else(|| f.get("size").and_then(|s| s.as_u64()))
+            .unwrap_or(0);
+        out.push(TagInfo {
+            tag: path.to_string(),
+            size_bytes: size,
+            ctx: None,
+            modalities: String::new(),
+        });
+    }
+    let _ = repo;
+    Ok(out)
 }
 
 /// Parse the size/context/modality row that follows a tag link
@@ -256,7 +397,7 @@ fn urlencode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
-            'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' | '.' | '~' | ':' => out.push(c),
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' | '.' | '~' | ':' | '/' => out.push(c),
             other => out.push_str(&format!("%{:02X}", other as u32)),
         }
     }
@@ -294,28 +435,54 @@ pub fn curated_catalog() -> HubCatalog {
         query: String::new(),
         entries: CURATED
             .iter()
-            .map(|(n, d)| HubEntry { name: (*n).to_string(), desc: (*d).to_string() })
+            .map(|(n, d)| HubEntry {
+                name: (*n).to_string(),
+                desc: (*d).to_string(),
+                source: Source::Ollama,
+            })
             .collect(),
         live: false,
     }
 }
 
-/// Cached live search: same query within the TTL returns the cached page.
-pub async fn search_cached(query: &str) -> KestrelResult<HubCatalog> {
+/// HF tree cache (same TTL as pages).
+pub async fn hf_files_cached(repo: &str) -> KestrelResult<Vec<TagInfo>> {
+    use std::collections::HashMap;
     use std::sync::Mutex;
-    static CACHE: Mutex<Option<(String, HubCatalog, std::time::Instant)>> = Mutex::new(None);
+    static CACHE: Mutex<Option<HashMap<String, (std::time::Instant, Vec<TagInfo>)>>> =
+        Mutex::new(None);
+    if let Ok(guard) = CACHE.lock() {
+        if let Some((at, files)) = guard.as_ref().and_then(|m| m.get(repo)) {
+            if at.elapsed() < TAGS_TTL {
+                return Ok(files.clone());
+            }
+        }
+    }
+    let files = hf_files(repo).await?;
+    if let Ok(mut guard) = CACHE.lock() {
+        guard
+            .get_or_insert_with(HashMap::new)
+            .insert(repo.to_string(), (std::time::Instant::now(), files.clone()));
+    }
+    Ok(files)
+}
+
+/// Cached live search: same query within the TTL returns the cached page.
+pub async fn search_cached(query: &str, source: Source) -> KestrelResult<HubCatalog> {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(String, Source, HubCatalog, std::time::Instant)>> = Mutex::new(None);
     let q = query.trim().to_string();
     if let Ok(guard) = CACHE.lock() {
-        if let Some((cq, cat, at)) = guard.as_ref() {
-            if *cq == q && at.elapsed() < SEARCH_CACHE_TTL {
+        if let Some((cq, cs, cat, at)) = guard.as_ref() {
+            if *cq == q && *cs == source && at.elapsed() < SEARCH_CACHE_TTL {
                 return Ok(cat.clone());
             }
         }
     }
-    let cat = match search(&q).await {
+    let cat = match search(&q, source).await {
         Ok(c) => c,
         Err(e) => {
-            if q.is_empty() {
+            if q.is_empty() && source == Source::Ollama {
                 // Only the fallback is usable offline with no query.
                 return Ok(curated_catalog());
             }
@@ -323,7 +490,7 @@ pub async fn search_cached(query: &str) -> KestrelResult<HubCatalog> {
         }
     };
     if let Ok(mut guard) = CACHE.lock() {
-        *guard = Some((q, cat.clone(), std::time::Instant::now()));
+        *guard = Some((q, source, cat.clone(), std::time::Instant::now()));
     }
     Ok(cat)
 }
@@ -465,13 +632,14 @@ fn score_tag(model: &str, tag: &TagInfo, host: &HostInfo) -> Suggestion {
 
 /// Evaluate the catalog's top `limit` models against this machine: fetch each
 /// model page (cached), score every tag, keep the best tag per model, rank.
+/// Ollama-catalog only — HF repos are scored when browsed, not batch-enumerated.
 pub async fn evaluate_suggestions(
     names: &[String],
     host: &HostInfo,
     limit: usize,
 ) -> KestrelResult<SuggestReport> {
     let mut items: Vec<Suggestion> = Vec::new();
-    for name in names.iter().take(limit) {
+    for name in names.iter().filter(|n| !n.contains('/')).take(limit) {
         if let Ok(page) = model_page_cached(name).await {
             let mut best: Option<Suggestion> = None;
             for tag in &page.tags {
@@ -569,7 +737,7 @@ mod tests {
     fn urlencodes_query_but_keeps_colon() {
         assert_eq!(urlencode("code llama"), "code%20llama");
         assert_eq!(urlencode("gemma3:12b"), "gemma3:12b");
-        assert_eq!(urlencode("a&b/c"), "a%26b%2Fc");
+        assert_eq!(urlencode("a&b/c"), "a%26b/c");
     }
 
     #[test]

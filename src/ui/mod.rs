@@ -88,6 +88,10 @@ pub struct ViewState {
     pub hub_window: usize,
     /// Hub sub-mode: Browse (registry) vs For You (machine suggestions).
     pub hub_mode: HubMode,
+    /// Hub source: ollama registry vs huggingface.
+    pub hub_source: crate::ops::hub::Source,
+    /// HF: fetched file tree for the selected repo (gguf weights).
+    pub hf_files: Option<(String, Vec<crate::ops::hub::TagInfo>)>,
     /// Saved machine evaluation ("For You") — computed once, kept for
     /// navigation, re-runnable.
     pub hub_suggest: Option<crate::ops::hub::SuggestReport>,
@@ -156,6 +160,8 @@ impl ViewState {
             hub_input: String::new(),
             hub_window: 0,
             hub_mode: HubMode::Browse,
+            hub_source: crate::ops::hub::Source::Ollama,
+            hf_files: None,
             hub_suggest: None,
             hub_suggest_loading: false,
             hw_ms,
@@ -558,11 +564,11 @@ async fn event_loop(
                     Action::HubSearch => {
                         let view = view.clone();
                         tokio::spawn(async move {
-                            let query = {
+                            let (query, source) = {
                                 let v = view.lock().unwrap();
-                                v.hub_search.clone()
+                                (v.hub_search.clone(), v.hub_source)
                             };
-                            match crate::ops::hub::search_cached(&query).await {
+                            match crate::ops::hub::search_cached(&query, source).await {
                                 Ok(cat) => {
                                     let mut v = view.lock().unwrap();
                                     v.hub_models = Some(cat);
@@ -582,18 +588,38 @@ async fn event_loop(
                     }
                     Action::HubTags(name) => {
                         let view = view.clone();
+                        let source = view.lock().unwrap().hub_source;
                         tokio::spawn(async move {
-                            match crate::ops::hub::model_page_cached(&name).await {
-                                Ok(page) => {
-                                    let mut v = view.lock().unwrap();
-                                    v.hub_page = Some((name.clone(), page));
-                                    v.hub_tag_selected = 0;
-                                    v.hub_loading = false;
+                            match source {
+                                crate::ops::hub::Source::Ollama => {
+                                    match crate::ops::hub::model_page_cached(&name).await {
+                                        Ok(page) => {
+                                            let mut v = view.lock().unwrap();
+                                            v.hub_page = Some((name.clone(), page));
+                                            v.hub_tag_selected = 0;
+                                            v.hub_loading = false;
+                                        }
+                                        Err(e) => {
+                                            let mut v = view.lock().unwrap();
+                                            v.hub_loading = false;
+                                            v.flash_err(format!("hub: {e}"));
+                                        }
+                                    }
                                 }
-                                Err(e) => {
-                                    let mut v = view.lock().unwrap();
-                                    v.hub_loading = false;
-                                    v.flash_err(format!("hub: {e}"));
+                                crate::ops::hub::Source::HuggingFace => {
+                                    match crate::ops::hub::hf_files_cached(&name).await {
+                                        Ok(files) => {
+                                            let mut v = view.lock().unwrap();
+                                            v.hf_files = Some((name.clone(), files));
+                                            v.hub_tag_selected = 0;
+                                            v.hub_loading = false;
+                                        }
+                                        Err(e) => {
+                                            let mut v = view.lock().unwrap();
+                                            v.hub_loading = false;
+                                            v.flash_err(format!("hub: {e}"));
+                                        }
+                                    }
                                 }
                             }
                         });
@@ -1026,6 +1052,29 @@ fn handle_key(
             view.hub_mode = HubMode::Browse;
             Action::None
         }
+        // Hub source: o ollama registry · h huggingface (fetch on switch).
+        K::Char('o') if hub_focus => {
+            view.hub_source = crate::ops::hub::Source::Ollama;
+            view.hub_selected = 0;
+            view.hub_window = 0;
+            view.hub_page = None;
+            view.hf_files = None;
+            view.hub_tag_selected = 0;
+            view.hub_side = HubSide::List;
+            view.hub_loading = true;
+            Action::HubSearch
+        }
+        K::Char('h') if hub_focus => {
+            view.hub_source = crate::ops::hub::Source::HuggingFace;
+            view.hub_selected = 0;
+            view.hub_window = 0;
+            view.hub_page = None;
+            view.hf_files = None;
+            view.hub_tag_selected = 0;
+            view.hub_side = HubSide::List;
+            view.hub_loading = true;
+            Action::HubSearch
+        }
         K::Char('f') if hub_focus => {
             view.hub_mode = HubMode::Suggest;
             if view.hub_suggest.is_none() && !view.hub_suggest_loading {
@@ -1258,14 +1307,27 @@ fn handle_key(
                 view.flash_err("hub: nothing selected");
                 return Action::None;
             };
-            let target = match &view.hub_page {
-                Some((n, page)) if n == &name => {
-                    match page.tags.get(view.hub_tag_selected) {
-                        Some(t) => format!("{name}:{}", t.tag),
-                        None => name,
+            // HF pulls use `hf.co/<repo>:<file>` (ollama's direct-GGUF form).
+            let target = if view.hub_source == crate::ops::hub::Source::HuggingFace {
+                match &view.hf_files {
+                    Some((n, files)) if n == &name => {
+                        match files.get(view.hub_tag_selected) {
+                            Some(f) => format!("hf.co/{name}:{}", f.tag),
+                            None => format!("hf.co/{name}"),
+                        }
                     }
+                    _ => format!("hf.co/{name}"),
                 }
-                _ => name,
+            } else {
+                match &view.hub_page {
+                    Some((n, page)) if n == &name => {
+                        match page.tags.get(view.hub_tag_selected) {
+                            Some(t) => format!("{name}:{}", t.tag),
+                            None => name,
+                        }
+                    }
+                    _ => name,
+                }
             };
             view.ask(
                 Action::HubPull(target.clone()),
@@ -1350,11 +1412,18 @@ fn hub_selected_name(view: &ViewState) -> Option<String> {
 /// without an extra ⏎.
 fn hub_maybe_fetch_tags(view: &ViewState) -> Option<Action> {
     let name = hub_selected_name(view)?;
-    let need_fetch = view
-        .hub_page
-        .as_ref()
-        .map(|(n, _)| n != &name)
-        .unwrap_or(true);
+    let need_fetch = match view.hub_source {
+        crate::ops::hub::Source::Ollama => view
+            .hub_page
+            .as_ref()
+            .map(|(n, _)| n != &name)
+            .unwrap_or(true),
+        crate::ops::hub::Source::HuggingFace => view
+            .hf_files
+            .as_ref()
+            .map(|(n, _)| n != &name)
+            .unwrap_or(true),
+    };
     need_fetch.then(|| Action::HubTags(name))
 }
 

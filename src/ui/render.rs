@@ -996,7 +996,10 @@ fn draw_details_pane(
         };
         let mut info: Vec<Line<'static>> = Vec::new();
         info.push(kv("model", entry.name.clone()));
-        info.push(kv("provider", "ollama registry".to_string()));
+        info.push(kv(
+            "provider",
+            entry.source.label().to_string(),
+        ));
         let info_h = info.len() as u16 + 1; // + blank separator
         let [info_z, tags_z, hint_z] = Layout::vertical([
             Constraint::Length(info_h),
@@ -1005,6 +1008,75 @@ fn draw_details_pane(
         ])
         .areas::<3>(inner);
         frame.render_widget(Paragraph::new(info), info_z);
+
+        // Hub · HF: file list + popularity card (P pulls hf.co/…).
+        if view.hub_source == crate::ops::hub::Source::HuggingFace {
+            let kv = |k: &str, v: String| {
+                Line::from(vec![
+                    Span::styled(format!(" {:<11}", k), Style::new().fg(theme.dim)),
+                    Span::raw(v),
+                ])
+            };
+            let mut lines: Vec<Line<'static>> = Vec::new();
+            lines.push(kv("model", entry.name.clone()));
+            lines.push(kv("provider", "huggingface".to_string()));
+            if !entry.desc.is_empty() {
+                lines.push(kv("stats", entry.desc.clone()));
+            }
+            lines.push(Line::from(""));
+            match &view.hf_files {
+                Some((n, files)) if n == &entry.name && !files.is_empty() => {
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            " gguf files ({} · {}) — ← list, j/k select",
+                            files.len(),
+                            if view.hub_side == super::HubSide::Tags { "focused" } else { "→ focus" }
+                        ),
+                        Style::new().fg(theme.dim),
+                    )));
+                    let vis = (tags_z.height.saturating_sub(1) as usize).max(1);
+                    let start = view.hub_tag_selected.saturating_sub(vis - 1);
+                    for (i, f) in files.iter().enumerate().skip(start).take(vis) {
+                        let style = if i == view.hub_tag_selected {
+                            Style::new().fg(theme.ok).bold()
+                        } else {
+                            Style::new().fg(theme.label)
+                        };
+                        lines.push(Line::from(Span::styled(
+                            format!(
+                                "  {} {}",
+                                if i == view.hub_tag_selected { "▸" } else { " " },
+                                f.tag
+                            ),
+                            style,
+                        )));
+                        lines.push(Line::from(Span::styled(
+                            format!("     {}", crate::ui::format::fmt_bytes(f.size_bytes)),
+                            Style::new().fg(theme.dim),
+                        )));
+                    }
+                    set_geometry(|g| {
+                        g.hub_tags = Some((tags_z.x, tags_z.y + 1, vis as u16));
+                    });
+                }
+                _ => {
+                    lines.push(Line::from(Span::styled(
+                        " ⏎ fetch gguf file list…",
+                        Style::new().fg(theme.dim),
+                    )));
+                    set_geometry(|g| g.hub_tags = None);
+                }
+            }
+            lines.push(Line::from(Span::styled(
+                " P pull hf.co/<repo>:<file> via ollama",
+                Style::new().fg(theme.dim),
+            )));
+            frame.render_widget(
+                Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }),
+                inner,
+            );
+            return;
+        }
 
         match &view.hub_page {
             Some((n, page)) if n == &entry.name => {
@@ -1395,7 +1467,14 @@ fn draw_hub_tab(
     let title = if view.hub_mode == super::HubMode::Suggest {
         " Hub · [b]rowse · [f]or you ◄ · e re-evaluate ".to_string()
     } else {
-        " Hub · [b]rowse ◄ · [f]or you ".to_string()
+        match view.hub_source {
+            crate::ops::hub::Source::Ollama => {
+                " Hub · [b]rowse ◄ · [f]or you · [o] ollama ◄ · [h] hf ".to_string()
+            }
+            crate::ops::hub::Source::HuggingFace => {
+                " Hub · [b]rowse ◄ · [f]or you · [o] ollama · [h] hf ◄ ".to_string()
+            }
+        }
     };
     let status = if view.hub_loading || view.hub_suggest_loading {
         " · fetching…"
@@ -1604,7 +1683,8 @@ fn draw_hub_browse_tab(
         .map(|e| {
             Row::new([
                 Cell::from(e.name.clone()).style(Style::new().fg(theme.label)),
-                Cell::from("ollama").style(Style::new().fg(theme.provider_color("ollama"))),
+                Cell::from(e.source.label())
+                    .style(Style::new().fg(theme.provider_color("ollama"))),
             ])
         });
     let header = Row::new([Cell::from("MODEL"), Cell::from("PROVIDER")])
