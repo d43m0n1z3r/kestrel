@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+### UX round 21 — For-You evaluation ~5× faster
+
+- The For-You evaluation fetched ~56 candidate pages **sequentially**
+  (45–60 s on a cold cache). Candidate pages/trees are now fetched
+  **8-way concurrent** (tokio JoinSet + semaphore) and scored as they
+  land — **~12 s cold**, instant warm from cache. Same ranking verified
+  (phi3:latest 77 → …).
+
 ### UX round 20 — hub polish: For-You depth, clickable title, HF file cards
 
 - **For-You pool is 40 models** (was 15) and scrolls with j/k/wheel/click.

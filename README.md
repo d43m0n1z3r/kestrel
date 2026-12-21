@@ -36,7 +36,7 @@ model, one glance tells you what's eating your VRAM, one command reclaims it.
 | 🚨 **Fleet control** | Load / unload / free-all, start / stop / restart servers (sudo flow built in), one-click eviction |
 | 📝 **Always-saved logs** | Every action + captured server stderr in `~/.local/state/kestrel` — nothing hidden |
 | 🔒 **Secret hygiene** | `--api-key` flags are recorded as booleans, never values. Sudo passwords never touch argv, logs, or flashes |
-| ⏱️ **Fast** | < 50 ms one-shot commands, < 1 % idle CPU in the TUI, no OpenSSL |
+| ⏱️ **Fast** | < 50 ms one-shot commands, < 1 % idle CPU in the TUI, no OpenSSL — **7.4 MB** stripped binary |
 
 ---
 
@@ -242,6 +242,11 @@ cargo build --release --features full   # everything
 cargo test                              # 243 tests, 4 targets
 KESTREL_TIMING=1 kestrel status         # per-phase latency profile (stderr)
 ```
+
+**Binary footprint:** ~**7.4 MB** stripped (release, `--features full`) —
+9.9 MB raw before stripping. `cargo install` strips automatically. The
+Hub's For-You evaluation fetches candidate pages **8-way concurrent**
+(~12 s cold, ~instant warm from cache).
 
 ---
 

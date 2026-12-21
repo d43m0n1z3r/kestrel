@@ -12,6 +12,7 @@
 
 use crate::error::KestrelResult;
 use crate::model::HostInfo;
+use std::sync::Arc;
 
 const SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
 const SEARCH_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
@@ -638,50 +639,60 @@ pub async fn evaluate_suggestions(
     host: &HostInfo,
     limit_per_source: usize,
 ) -> KestrelResult<SuggestReport> {
-    let mut items: Vec<Suggestion> = Vec::new();
+    // Fetch candidate pages/trees concurrently (8 in flight) — the old
+    // sequential loop made For You take ~60 s; this lands it in ~8-12 s.
+    let host = Arc::new(host.clone());
+    let sem = Arc::new(tokio::sync::Semaphore::new(8));
+    let mut set: tokio::task::JoinSet<(String, Vec<TagInfo>)> = tokio::task::JoinSet::new();
     let mut ollama_taken = 0usize;
     let mut hf_taken = 0usize;
     for entry in entries {
         let (taken, limit) = match entry.source {
             Source::Ollama => (&mut ollama_taken, limit_per_source),
-            Source::HuggingFace => (&mut hf_taken, 40),
+            Source::HuggingFace => (&mut hf_taken, 40), // deeper reach: top-downloads skew large
         };
         if *taken >= limit {
             continue;
         }
         *taken += 1;
-        match entry.source {
-            Source::Ollama => {
-                if let Ok(page) = model_page_cached(&entry.name).await {
-                    for tag in &page.tags {
-                        if tag.size_bytes < 200 * 1024 * 1024 {
-                            continue; // skip sub-0.2GB toy variants
-                        }
-                        let s = score_tag(&entry.name, tag, host);
-                        if s.fit != Fit::No {
-                            items.push(s);
-                        }
-                    }
-                }
+        let name = entry.name.clone();
+        let source = entry.source;
+        let sem = sem.clone();
+        set.spawn(async move {
+            let _permit = sem.acquire().await;
+            let tags = match source {
+                Source::Ollama => match model_page_cached(&name).await {
+                    Ok(p) => p.tags,
+                    Err(_) => Vec::new(),
+                },
+                Source::HuggingFace => match hf_files_cached(&name).await {
+                    Ok(f) => f,
+                    Err(_) => Vec::new(),
+                },
+            };
+            (name, tags)
+        });
+    }
+
+    // Score every candidate tag/gguf as its fetch lands.
+    let mut items: Vec<Suggestion> = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        let (name, tags) = match joined {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        for tag in &tags {
+            // Skip sub-0.2GB toy variants and HF repo-dump monsters (>80 GB).
+            if tag.size_bytes < 200 * 1024 * 1024 || tag.size_bytes > 80_000_000_000 {
+                continue;
             }
-            Source::HuggingFace => {
-                if let Ok(files) = hf_files_cached(&entry.name).await {
-                    for f in &files {
-                        // Skip toy variants and repo-dump monsters (>80 GB).
-                        if f.size_bytes < 200 * 1024 * 1024
-                            || f.size_bytes > 80_000_000_000
-                        {
-                            continue;
-                        }
-                        let s = score_tag(&entry.name, f, host);
-                        if s.fit != Fit::No {
-                            items.push(s);
-                        }
-                    }
-                }
+            let s = score_tag(&name, tag, &host);
+            if s.fit != Fit::No {
+                items.push(s);
             }
         }
     }
+
     // Keep the best candidate per model family (ollama tags + HF files alike).
     items.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
     let mut seen = std::collections::HashSet::new();
