@@ -121,39 +121,77 @@ pub fn draw(
 ) {
     let area = frame.area();
     let hint_h: u16 = if area.height >= 24 { 1 } else { 0 };
+    let banner_h: u16 = if area.height >= 26 && area.width >= 72 { 3 } else { 0 };
     let rows = snap
         .loaded
         .len()
-        .min(area.height.saturating_sub(6 + hint_h + 4) as usize)
+        .min(area.height.saturating_sub(6 + hint_h + banner_h) as usize)
         as u16;
     let models_h = (3 + rows).max(4).min(area.height);
 
-    // Gauge row: three bordered boxes in ONE row (GPU · CPU · MEM), stacking
-    // vertically on narrow terminals (<72 cols) so they stay readable.
-    let strip_h: u16 = 1;
-    let [gauges_z, strip_z, middle_z, rest_z] = Layout::vertical([
+    // Vertical skeleton: banner · gauges · strip · content · hint.
+    let [banner_z, gauges_z, strip_z, content_z, hint_z] = Layout::vertical([
+        Constraint::Length(banner_h),
         Constraint::Length(4),
-        Constraint::Length(strip_h),
-        Constraint::Length(models_h),
+        Constraint::Length(1),
         Constraint::Min(0),
+        Constraint::Length(hint_h),
     ])
-    .areas::<4>(area);
+    .areas::<5>(area);
 
-    let [tabs_z, hint_z] = Layout::vertical([Constraint::Min(0), Constraint::Length(hint_h)])
-        .areas::<2>(rest_z);
+    // Content: left = models + tabs; right = ALWAYS-ON details pane (≥100
+    // cols). The pane follows the focused selection — no Enter toggle needed.
+    let show_details = content_z.width >= 100;
+    let [left_z, details_z] = if show_details {
+        Layout::horizontal([Constraint::Min(56), Constraint::Length(48)])
+            .areas::<2>(content_z)
+    } else {
+        [content_z, Rect::default()]
+    };
+    let [models_z, tabs_z] = Layout::vertical([Constraint::Length(models_h), Constraint::Min(0)])
+        .areas::<2>(left_z);
 
+    if banner_h > 0 {
+        draw_banner(frame, banner_z, theme);
+    }
     draw_gauge_row(frame, gauges_z, snap, theme, view, now);
     draw_status_strip(frame, strip_z, snap, theme, view, now);
-    draw_middle(frame, middle_z, snap, theme, view, now);
-    // Bottom zone (tabs) shares vertical space with the drawer when it is
-    // open and the tab can show details — the drawer renders beside content.
-    let _ = middle_z;
+    draw_active_models(frame, models_z, snap, theme, view, now);
     draw_tabs_zone(frame, tabs_z, snap, theme, view.filter.trim(), view, view.tab, now);
+    if show_details {
+        draw_details_pane(frame, details_z, snap, theme, view, now);
+    }
     if hint_h > 0 {
         draw_hint(frame, hint_z, theme, view, now);
     }
     // Modal confirmations render last, centered over everything.
     draw_confirm_modal(frame, area, theme, view);
+}
+
+/// ASCII wordmark (figlet `smshadow`), centered, accent-colored. Hidden on
+/// short/narrow terminals where the space matters more than the art.
+const BANNER: [&str; 3] = [
+    " |  / __|  __|__ __|_ \\ __| |    ",
+    " . <  _| \\__ \\   |    / _|  |    ",
+    "_|\\_\\___|____/  _| _|_\\___|____| ",
+];
+
+fn draw_banner(frame: &mut ratatui::Frame, area: Rect, theme: &Theme) {
+    let w = BANNER.iter().map(|l| l.chars().count()).max().unwrap_or(0) as u16;
+    if area.width < w || area.height < 3 {
+        return;
+    }
+    let x = area.x + (area.width - w) / 2;
+    for (i, line) in BANNER.iter().enumerate() {
+        let rect = Rect { x, y: area.y + i as u16, width: w, height: 1 };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                (*line).to_string(),
+                Style::new().fg(theme.ok).bold(),
+            ))),
+            rect,
+        );
+    }
 }
 
 /// Centered modal for pending confirmations (`l`/`u`/`D`/`P`/`E`): the only
@@ -382,8 +420,8 @@ fn speed_line(asset: &ModelAsset, gpu: Option<&crate::model::Gpu>) -> Option<Str
     })
 }
 
-/// Detail drawer body for a disk ASSET (Inventory / Storage tabs).
-fn draw_asset_drawer(
+/// Detail body for a disk ASSET (Asset Details pane).
+fn draw_asset_body(
     frame: &mut ratatui::Frame,
     area: Rect,
     asset: &ModelAsset,
@@ -455,7 +493,7 @@ fn draw_asset_drawer(
     let hint = if view.tab == 1 {
         " this row = Storage & Dupes detail"
     } else {
-        " l load · u unload · Enter close"
+        " l load · u unload · D delete · P pull"
     };
     lines.push(Line::from(Span::styled(hint, Style::new().fg(theme.dim))));
     frame.render_widget(
@@ -548,34 +586,6 @@ fn draw_status_strip(
         Paragraph::new(Line::from(right).alignment(ratatui::layout::Alignment::Right)),
         right_z,
     );
-}
-
-fn draw_middle(
-    frame: &mut ratatui::Frame,
-    area: Rect,
-    snap: &Snapshot,
-    theme: &Theme,
-    view: &super::ViewState,
-    now: DateTime<Utc>,
-) {
-    if area.height == 0 || area.width < 20 {
-        return;
-    }
-    // Drawer beside the models pane when Models-focused; beside the tab list
-    // when Tabs-focused (handled inside draw_tabs_zone).
-    let beside_models = view.drawer_open && area.width >= 80 && view.focus == Focus::Models;
-    let models_area = if beside_models {
-        let [models_z, drawer_z] = Layout::horizontal([
-            Constraint::Min(40),
-            Constraint::Length(36),
-        ])
-        .areas::<2>(area);
-        draw_drawer(frame, drawer_z, snap, theme, view, now);
-        models_z
-    } else {
-        area
-    };
-    draw_active_models(frame, models_area, snap, theme, view, now);
 }
 
 fn draw_active_models(
@@ -726,11 +736,10 @@ fn user_facing_name(inst: &LoadedInstance, snap: &Snapshot) -> String {
     inst.instance_id.clone()
 }
 
-/// Right-hand detail drawer. Shows the selection of the pane it was opened
-/// from (Models -> instance details; Tabs -> asset details) and keeps
-/// following that pane's selection while open. Text wraps instead of
-/// truncating, so long ids/paths stay fully visible.
-fn draw_drawer(
+/// Always-on right pane: details of the current selection, no toggle needed.
+/// Models focus → instance details; Inventory/Storage tabs → asset details;
+/// anything else → a quiet placeholder. Empty when nothing is selected.
+fn draw_details_pane(
     frame: &mut ratatui::Frame,
     area: Rect,
     snap: &Snapshot,
@@ -738,12 +747,8 @@ fn draw_drawer(
     view: &super::ViewState,
     now: DateTime<Utc>,
 ) {
-    let inventory_pane = view.focus == Focus::Tabs;
-    let (title, assets, list) = if inventory_pane {
-        (" Asset Details ", display_inventory(snap, view), Vec::new())
-    } else {
-        (" Model Details ", Vec::new(), display_list(snap, view))
-    };
+    let inventory_pane = view.focus == Focus::Tabs && view.tab <= 1;
+    let title = if inventory_pane { " Asset Details " } else { " Model Details " };
     let block = Block::bordered()
         .border_set(border::ROUNDED)
         .title(Span::styled(title, Style::new().fg(theme.label).bold()))
@@ -754,26 +759,39 @@ fn draw_drawer(
         return;
     }
 
-    let nothing = || {
-        Paragraph::new(Line::from(Span::styled(
+    let mut placeholder = |hint: &str| {
+        let mut lines = vec![Line::from("")];
+        lines.push(Line::from(Span::styled(
             " nothing selected",
+            Style::new().fg(theme.dim).bold(),
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(" {hint}"),
             Style::new().fg(theme.dim),
-        )))
+        )));
+        frame.render_widget(Paragraph::new(lines), inner);
     };
 
     // Tabs pane -> asset details (Inventory + Storage share the selection).
     if inventory_pane {
+        let assets = display_inventory(snap, view);
         let Some(asset) = assets.get(view.inv_selected) else {
-            frame.render_widget(nothing(), inner);
+            placeholder("focus Inventory [1] and move with j/k");
             return;
         };
-        draw_asset_drawer(frame, inner, asset, theme, view, snap.host.gpus.first());
+        draw_asset_body(frame, inner, asset, theme, view, snap.host.gpus.first());
         return;
     }
 
-    // Models pane -> instance details.
+    // Models focus -> instance details; other tabs have no selection.
+    if view.focus != Focus::Models {
+        placeholder("focus a model or an Inventory row with j/k");
+        return;
+    }
+    let list = display_list(snap, view);
     let Some(inst) = list.get(view.selected) else {
-        frame.render_widget(nothing(), inner);
+        placeholder("focus Models with `m`, then move with j/k");
         return;
     };
 
@@ -855,7 +873,7 @@ fn draw_drawer(
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        " l load · u unload · c copy id",
+        " l load · u unload · D delete · P pull",
         Style::new().fg(theme.dim),
     )));
     frame.render_widget(
@@ -876,7 +894,7 @@ fn draw_tabs_zone(
     filter: &str,
     view: &super::ViewState,
     tab: usize,
-    now: DateTime<Utc>,
+    _now: DateTime<Utc>,
 ) {
     let focused = view.focus == Focus::Tabs;
     if area.height == 0 {
@@ -905,19 +923,6 @@ fn draw_tabs_zone(
     }
 
     let tab = tab % TAB_TITLES.len();
-    // With the drawer open on tabs [1]/[2], the asset details render beside
-    // the list — same pattern as the Active models pane.
-    if view.drawer_open && area.width >= 100 && tab <= 1 {
-        let [list_z, drawer_z] = Layout::horizontal([Constraint::Min(40), Constraint::Length(36)])
-            .areas::<2>(inner);
-        match tab {
-            0 => draw_inventory_tab(frame, list_z, snap, theme, filter, view),
-            1 => draw_storage_tab(frame, list_z, snap, theme, view),
-            _ => {}
-        }
-        draw_drawer(frame, drawer_z, snap, theme, view, now);
-        return;
-    }
     match tab {
         0 => draw_inventory_tab(frame, inner, snap, theme, filter, view),
         1 => draw_storage_tab(frame, inner, snap, theme, view),
@@ -1083,47 +1088,148 @@ fn draw_slots_tab(frame: &mut ratatui::Frame, area: Rect, snap: &Snapshot, theme
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-/// Tab [4]: GPUs + top RSS PIDs (unattributed VRAM visibility, `SPEC.md` §6.C).
+/// Tab [4]: hardware + servers, two tables with load bars — scannable at a
+/// glance instead of a loose column of lines.
 fn draw_gpus_tab(frame: &mut ratatui::Frame, area: Rect, snap: &Snapshot, theme: &Theme) {
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    if snap.host.cpu_model.is_empty() {
-        lines.push(Line::from(Span::styled("  CPU: unknown", Style::new().fg(theme.dim))));
-    } else {
-        lines.push(Line::from(Span::styled(
-            format!("  CPU: {}", snap.host.cpu_model),
-            Style::new().fg(theme.label),
-        )));
-    }
+    let srv_count = snap.providers.len() as u16;
+    let [hw_z, srv_z] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length((srv_count + 2).max(3)),
+    ])
+    .areas::<2>(area);
+
+    // ── Hardware: CPU / MEM / each GPU with load bars ──
+    let mut hw_rows: Vec<Row<'static>> = Vec::new();
+    hw_rows.push(Row::new([
+        Cell::from("CPU"),
+        Cell::from(if snap.host.cpu_model.is_empty() {
+            "unknown".to_string()
+        } else {
+            snap.host.cpu_model.clone()
+        }),
+        Cell::from(Span::styled(
+            crate::ui::widgets::SegmentedBar::new(
+                (snap.host.cpu_usage_pct as u64).min(100),
+                100,
+                14,
+            )
+            .render_to_string(),
+            Style::new().fg(theme.provider_color("vllm")),
+        )),
+        Cell::from(format!("{:.0}%", snap.host.cpu_usage_pct)),
+        Cell::from("-"),
+        Cell::from("-"),
+    ]));
+    hw_rows.push(Row::new([
+        Cell::from("MEM"),
+        Cell::from("system RAM"),
+        Cell::from(Span::styled(
+            crate::ui::widgets::SegmentedBar::new(snap.host.ram_used_bytes, snap.host.ram_total_bytes, 14)
+                .render_to_string(),
+            Style::new().fg(theme.provider_color("hf")),
+        )),
+        Cell::from(format!(
+            "{}/{} GB",
+            snap.host.ram_used_bytes / 1_000_000_000,
+            snap.host.ram_total_bytes / 1_000_000_000
+        )),
+        Cell::from("-"),
+        Cell::from("-"),
+    ]));
     for g in &snap.host.gpus {
-        lines.push(Line::from(Span::styled(
-            format!(
-                "  GPU {}: {} — {}/{} · {}°C · {}W",
-                g.index,
-                g.name,
-                fmt_gb(g.vram_used_bytes),
-                fmt_gb(g.vram_total_bytes),
-                g.temperature_c.map(|t| t.to_string()).unwrap_or_else(|| "-".into()),
-                g.power_watts.map(|w| format!("{w}W")).unwrap_or_else(|| "-".into()),
-            ),
-            Style::new().fg(theme.label),
-        )));
+        hw_rows.push(Row::new([
+            Cell::from(format!("GPU {}", g.index)),
+            Cell::from(g.name.clone()),
+            Cell::from(Span::styled(
+                crate::ui::widgets::SegmentedBar::new(g.vram_used_bytes, g.vram_total_bytes, 14)
+                    .render_to_string(),
+                Style::new().fg(theme.provider_color("llama.cpp")),
+            )),
+            Cell::from(format!(
+                "{}/{} GB",
+                g.vram_used_bytes / 1_000_000_000,
+                g.vram_total_bytes / 1_000_000_000
+            )),
+            Cell::from(g.temperature_c.map(|t| format!("{t}°C")).unwrap_or_else(|| "-".into())),
+            Cell::from(g.power_watts.map(|w| format!("{w}W")).unwrap_or_else(|| "-".into())),
+        ]));
     }
-    if snap.host.gpus.is_empty() {
-        lines.push(Line::from(Span::styled("  no GPUs detected", Style::new().fg(theme.dim))));
-    }
-    for p in &snap.providers {
-        lines.push(Line::from(Span::styled(
-            format!(
-                "  {} {} pid:{} bind:{}",
-                p.kind.label(),
-                p.id,
-                p.pid.map(|x| x.to_string()).unwrap_or_else(|| "-".into()),
-                p.bind_addr.clone().unwrap_or_else(|| "-".into()),
-            ),
-            Style::new().fg(theme.provider_color(p.kind.label())),
-        )));
-    }
-    frame.render_widget(Paragraph::new(lines), area);
+    let hw_header = Row::new([
+        Cell::from("HW"),
+        Cell::from("DEVICE"),
+        Cell::from("LOAD"),
+        Cell::from("USED"),
+        Cell::from("TEMP"),
+        Cell::from("POWER"),
+    ])
+    .style(Style::new().fg(theme.dim).add_modifier(Modifier::BOLD));
+    let hw_block = Block::bordered()
+        .border_set(border::ROUNDED)
+        .title(Span::styled(" Hardware ", Style::new().fg(theme.label).bold()))
+        .border_style(Style::new().fg(theme.border));
+    let hw_table = Table::new(
+        hw_rows,
+        [
+            Constraint::Length(6),
+            Constraint::Min(16),
+            Constraint::Length(16),
+            Constraint::Length(10),
+            Constraint::Length(6),
+            Constraint::Length(6),
+        ],
+    )
+    .header(hw_header)
+    .block(hw_block);
+    frame.render_widget(hw_table, hw_z);
+
+    // ── Servers: one row per provider ──
+    let srv_rows = snap.providers.iter().map(|p| {
+        let (glyph, color) = match p.status {
+            crate::model::ProviderStatus::Running => ("●", theme.ok),
+            crate::model::ProviderStatus::AuthRequired => ("▲", theme.warn),
+            _ => ("○", theme.dim),
+        };
+        let port = p
+            .port
+            .map(|pt| format!(":{pt}"))
+            .unwrap_or_else(|| "-".into());
+        Row::new([
+            Cell::from(p.kind.label().to_string())
+                .style(Style::new().fg(theme.provider_color(p.kind.label()))),
+            Cell::from(Span::styled(
+                format!("{glyph} {}", format!("{:?}", p.status).to_lowercase()),
+                Style::new().fg(color),
+            )),
+            Cell::from(p.pid.map(|x| x.to_string()).unwrap_or_else(|| "-".into())),
+            Cell::from(port),
+            Cell::from(p.bind_addr.clone().unwrap_or_else(|| "-".into())),
+        ])
+    });
+    let srv_header = Row::new([
+        Cell::from("PROVIDER"),
+        Cell::from("STATUS"),
+        Cell::from("PID"),
+        Cell::from("PORT"),
+        Cell::from("BIND"),
+    ])
+    .style(Style::new().fg(theme.dim).add_modifier(Modifier::BOLD));
+    let srv_block = Block::bordered()
+        .border_set(border::ROUNDED)
+        .title(Span::styled(" Servers ", Style::new().fg(theme.label).bold()))
+        .border_style(Style::new().fg(theme.border));
+    let srv_table = Table::new(
+        srv_rows,
+        [
+            Constraint::Length(12),
+            Constraint::Length(14),
+            Constraint::Length(8),
+            Constraint::Length(8),
+            Constraint::Min(12),
+        ],
+    )
+    .header(srv_header)
+    .block(srv_block);
+    frame.render_widget(srv_table, srv_z);
 }
 
 /// Tab [5]: live logs — kestrel's always-on event log + captured
@@ -1187,7 +1293,7 @@ fn draw_hint(
     }
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            " j/k move  m models  / filter  s sort  ⏎ details  [1]+l/u load·unload  D del·P pull  E free  p ping  c copy  r refresh  q quit",
+            " j/k move  m models  / filter·esc back  s sort  [1]+l/u load·unload  D del·P pull  E free  p ping  c copy  r refresh  q quit",
             Style::new().fg(theme.dim),
         ))),
         area,

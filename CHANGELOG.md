@@ -4,6 +4,24 @@ All notable changes to this project will be documented in this file.
 
 ## [0.1.0] — 2026-12-21
 
+### UX round 11 — banner, always-on details pane, GPUs tab redesign
+
+- **ASCII wordmark** (figlet `smshadow`, accent-colored, centered) above the
+  GPU/CPU/MEM gauges; hidden on short/narrow terminals where rows matter
+  more than art.
+- **Always-on details pane**: the Enter-toggled drawer is gone. On ≥100-col
+  terminals the right side is a persistent 48-col pane that automatically
+  follows the focused selection — Models focus → instance details (params,
+  caps, est tok/s, sub-agents included); Inventory/Storage → asset details;
+  other tabs → quiet placeholder. Nothing selected → "nothing selected" with
+  a how-to hint. Below 100 cols the pane hides (tables keep full width).
+- **GPUs & PIDs tab redesigned** into two bordered tables — *Hardware*
+  (CPU/MEM/GPU rows with load bars, used/total, temp, power) and *Servers*
+  (provider, status glyph, PID, port, bind) — replacing the single loose
+  column.
+- **Footer gained `esc back`** next to the `/` filter hint; removed the
+  obsolete `⏎ details` hint (details are automatic now).
+
 ### UX round 10 — modal confirmations for every state-changing key
 
 - **Centered confirmation modals** replace the two-press delete flash: `D`

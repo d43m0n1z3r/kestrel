@@ -46,8 +46,6 @@ pub struct ViewState {
     pub inv_selected: usize,
     /// Sort key cycling with `s`.
     pub sort: render::SortKey,
-    /// `Enter` toggles the right-hand detail drawer.
-    pub drawer_open: bool,
     /// Transient footer message: (text, is_error, shown-until).
     pub flash: Option<(String, bool, DateTime<Utc>)>,
     /// Last unloaded target (ollama tag or llama.cpp path) — `l` prefers it so
@@ -73,7 +71,6 @@ impl ViewState {
             selected: 0,
             inv_selected: 0,
             sort: render::SortKey::Vram,
-            drawer_open: false,
             flash: None,
             last_unloaded: None,
             confirm: None,
@@ -502,10 +499,6 @@ fn handle_key(view: &Shared<ViewState>, data: &Shared<Option<Snapshot>>, code: K
                 Focus::Models => Focus::Tabs,
                 Focus::Tabs => Focus::Header,
             };
-            Action::None
-        }
-        K::Enter | K::Char('d') => {
-            view.drawer_open = !view.drawer_open;
             Action::None
         }
         K::Char('/') => {
