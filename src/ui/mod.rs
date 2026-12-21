@@ -53,6 +53,9 @@ pub struct ViewState {
     /// Last unloaded target (ollama tag or llama.cpp path) — `l` prefers it so
     /// "unload then re-load the same thing" is a single keypress.
     pub last_unloaded: Option<String>,
+    /// Armed destructive delete: (target, deadline). First `D` arms; a second
+    /// `D` on the same target before the deadline executes it.
+    pending_delete: Option<(String, DateTime<Utc>)>,
 }
 
 impl ViewState {
@@ -68,6 +71,7 @@ impl ViewState {
             drawer_open: false,
             flash: None,
             last_unloaded: None,
+            pending_delete: None,
         }
     }
 
@@ -93,6 +97,10 @@ enum Action {
     Unload(String),
     /// Free-all VRAM.
     Free,
+    /// Delete an inventory target (ollama tag or GGUF path) — already confirmed.
+    Delete(String),
+    /// Pull/update an ollama tag (background, flash progress).
+    Pull(String),
 }
 
 /// Run the interactive TUI until the user quits (`q` / Ctrl+C).
@@ -268,6 +276,60 @@ async fn event_loop(
                                     v.flash_ok(format!("unloaded {n} instance(s) of `{tag}`"));
                                 }
                                 Err(e) => view.lock().unwrap().flash_err(format!("unload: {e}")),
+                            }
+                            refresh.notify_one();
+                        });
+                    }
+                    Action::Delete(target) => {
+                        let view = view.clone();
+                        let refresh = refresh.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let cfg = crate::config::Config::load();
+                            let rt = match tokio::runtime::Runtime::new() {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    view.lock().unwrap().flash_err(format!("delete: {e}"));
+                                    return;
+                                }
+                            };
+                            match rt.block_on(crate::ops::lifecycle::delete_target(&cfg, &target))
+                            {
+                                Ok(msg) => view.lock().unwrap().flash_ok(msg),
+                                Err(e) => view.lock().unwrap().flash_err(format!("delete: {e}")),
+                            }
+                            refresh.notify_one();
+                        });
+                    }
+                    Action::Pull(tag) => {
+                        let view = view.clone();
+                        let refresh = refresh.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let cfg = crate::config::Config::load();
+                            let rt = match tokio::runtime::Runtime::new() {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    view.lock().unwrap().flash_err(format!("pull: {e}"));
+                                    return;
+                                }
+                            };
+                            // Progress lands in the flash line; the final
+                            // message replaces it.
+                            let reporter_view = view.clone();
+                            let tag_for_progress = tag.clone();
+                            let report = move |line: String| {
+                                reporter_view
+                                    .lock()
+                                    .unwrap()
+                                    .flash_ok(format!("pull `{tag_for_progress}`: {line}"));
+                            };
+                            match rt.block_on(crate::ops::lifecycle::pull_ollama_progress(
+                                &cfg, &tag, &report,
+                            )) {
+                                Ok(total) => view.lock().unwrap().flash_ok(format!(
+                                    "pulled `{tag}` ({})",
+                                    crate::ops::storage::human_bytes(total)
+                                )),
+                                Err(e) => view.lock().unwrap().flash_err(format!("pull: {e}")),
                             }
                             refresh.notify_one();
                         });
@@ -504,6 +566,56 @@ fn handle_key(view: &Shared<ViewState>, data: &Shared<Option<Snapshot>>, code: K
             }
         }
         K::Char('E') => Action::Free,
+        // `D` delete — two-press confirm: first press arms (6 s window),
+        // second press on the SAME target executes. Only meaningful on the
+        // inventory/storage selection.
+        K::Char('D') => {
+            let Some(target) = inventory_focus
+                .then(|| inventory.get(view.inv_selected))
+                .flatten()
+                .and_then(delete_target_of)
+            else {
+                view.flash_err("delete: select a model on the Inventory tab first");
+                return Action::None;
+            };
+            // Never delete weights a running instance holds.
+            if list.iter().any(|i| i.instance_id == format!("path:{target}")) {
+                view.flash_err("delete: this model is loaded — unload it first");
+                return Action::None;
+            }
+            let now = Utc::now();
+            match &view.pending_delete {
+                Some((armed, deadline)) if *armed == target && *deadline > now => {
+                    view.pending_delete = None;
+                    Action::Delete(target)
+                }
+                _ => {
+                    view.pending_delete =
+                        Some((target.clone(), now + chrono::Duration::seconds(6)));
+                    view.flash_err(format!(
+                        "⚠ press D again within 6s to delete {target}"
+                    ));
+                    Action::None
+                }
+            }
+        }
+        // `P` pull/update — ollama tags only (GGUF files are already on disk).
+        K::Char('P') => {
+            let Some(asset) = inventory_focus
+                .then(|| inventory.get(view.inv_selected))
+                .flatten()
+            else {
+                view.flash_err("pull: select a model on the Inventory tab first");
+                return Action::None;
+            };
+            match ollama_tag_of_asset(asset) {
+                Some(tag) => Action::Pull(tag),
+                None => {
+                    view.flash_err("pull: only ollama models can be pulled (loose GGUFs are already on disk)");
+                    Action::None
+                }
+            }
+        }
         K::Char('p') => {
             if let Some(snap) = snap {
                 let summary = snap
@@ -571,9 +683,14 @@ fn ollama_tag_of_asset(asset: &crate::model::ModelAsset) -> Option<String> {
         .map(|r| r.local_ref.clone())
 }
 
+/// What `D` should delete for the selected asset: its ollama tag (first
+/// ollama ref) or its GGUF path on disk.
+fn delete_target_of(asset: &crate::model::ModelAsset) -> Option<String> {
+    ollama_tag_of_asset(asset).or_else(|| llama_path_of_asset(asset))
+}
+
 /// llama.cpp GGUF path from an asset's provider refs or its own paths.
-fn llama_path_of_asset(asset: &crate::model::ModelAsset) -> Option<String> {
-    if let Some(r) = asset
+fn llama_path_of_asset(asset: &crate::model::ModelAsset) -> Option<String> {    if let Some(r) = asset
         .provider_refs
         .iter()
         .find(|r| r.kind == crate::model::ProviderKind::LlamaCpp)

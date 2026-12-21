@@ -106,9 +106,16 @@ fn match_tier3_ref(
     _models: &[ModelAsset],
 ) -> Option<usize> {
     // instance_id convention: `<provider_id>:<local_ref>`
-    let idx = by_ref.get(&inst.instance_id).copied();
-    if idx.is_some() {
-        return idx;
+    if let Some(idx) = by_ref.get(&inst.instance_id) {
+        return Some(*idx);
+    }
+    // Ollama instance ids carry a digest/tag suffix (`ollama:tag#x`) while
+    // refs are bare `ollama:tag` — observed live: the running instance stayed
+    // unmapped because of the suffix.
+    if let Some((base, _)) = inst.instance_id.split_once('#') {
+        if let Some(idx) = by_ref.get(base) {
+            return Some(*idx);
+        }
     }
     // Last resort within tier 3: display-name containment is NOT used (too loose).
     // Providers set provider_ref on instance_id in phase 2; fall through.

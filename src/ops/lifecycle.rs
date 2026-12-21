@@ -722,11 +722,15 @@ pub async fn unload_model(
     Ok(evicted)
 }
 
-/// `pull ollama:<tag>`: stream `POST /api/pull` NDJSON progress lines, printing
-/// `\r{status} {pct}%` per update. Returns the total transfer size in bytes
-/// (0 when the server never reported a total).
-pub async fn pull_ollama(cfg: &Config, tag: &str) -> KestrelResult<u64> {
-    use std::io::Write;
+/// `pull ollama:<tag>`: stream `POST /api/pull` NDJSON progress lines, calling
+/// `report` with each `status` (+ percent when known). Returns the total
+/// transfer size in bytes (0 when the server never reported a total).
+/// The TUI passes a flash-updating reporter; the CLI prints `\r` lines.
+pub async fn pull_ollama_progress(
+    cfg: &Config,
+    tag: &str,
+    report: &dyn Fn(String),
+) -> KestrelResult<u64> {
     let base = ollama_base(cfg);
     // NOTE: no whole-request timeout — a multi-GB pull legitimately runs for
     // minutes; reqwest's total timeout would abort mid-stream (observed as
@@ -778,17 +782,48 @@ pub async fn pull_ollama(cfg: &Config, tag: &str) -> KestrelResult<u64> {
                 (Some(c), Some(t)) if t > 0 => format!(" {:.1}%", c as f64 / t as f64 * 100.0),
                 _ => String::new(),
             };
-            print!("\r{status}{pct}        ");
-            let _ = std::io::stdout().flush();
+            report(format!("{status}{pct}"));
         }
     }
+    Ok(total)
+}
+
+/// `pull ollama:<tag>` (CLI): progress as in-place `\r` lines on stdout.
+pub async fn pull_ollama(cfg: &Config, tag: &str) -> KestrelResult<u64> {
+    use std::io::Write;
+    let total = pull_ollama_progress(cfg, tag, &|line| {
+        print!("\r{line}        ");
+        let _ = std::io::stdout().flush();
+    })
+    .await?;
     println!();
     Ok(total)
 }
 
+/// Delete an inventory target — the TUI `D` verb after its confirm press.
+/// Ollama tags go through `DELETE /api/delete`; filesystem paths (loose
+/// GGUFs) are unlinked. The caller is responsible for the two-press
+/// confirmation; this function is the irreversible part.
+pub async fn delete_target(cfg: &Config, target: &str) -> KestrelResult<String> {
+    if target.starts_with('/') {
+        let p = std::path::Path::new(target);
+        let bytes = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        std::fs::remove_file(p)
+            .map_err(|e| KestrelError::Runtime(format!("delete {target}: {e}")))?;
+        crate::ops::logs::log_event(
+            "delete",
+            &format!("file {target} ({})", human_bytes(bytes)),
+        );
+        Ok(format!("deleted {} ({})", target, human_bytes(bytes)))
+    } else {
+        ollama_delete(cfg, target).await?;
+        crate::ops::logs::log_event("delete", &format!("ollama `{target}`"));
+        Ok(format!("deleted ollama model `{target}`"))
+    }
+}
+
 /// `rm <model>` (ollama refs): `DELETE /api/delete {"model": tag}`.
-pub async fn ollama_delete(cfg: &Config, tag: &str) -> KestrelResult<()> {
-    let base = ollama_base(cfg);
+pub async fn ollama_delete(cfg: &Config, tag: &str) -> KestrelResult<()> {    let base = ollama_base(cfg);
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()?;

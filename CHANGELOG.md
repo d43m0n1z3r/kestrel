@@ -4,6 +4,32 @@ All notable changes to this project will be documented in this file.
 
 ## [0.1.0] — 2026-12-21
 
+### UX round 9 — one row per real model, aliases, inventory management
+
+- **`ls` dropped models with `:unknown` ids** (observed: bonsai-4b vanished —
+  both bonsai Q2_0 GGUFs share the non-content-derived canonical id, and the
+  CLI's unique-dedupe collapsed them). Dedupe now skips `:unknown` ids, same
+  rule as the reconcile merge.
+- **Aliases grouped by real weights identity**: ollama tags built from the
+  same GGUF share the weights blob even though their manifest digests differ
+  (observed: `qwen3-vl-4b:64k` and `:32k` both `FROM sha256-a702ad9a…`).
+  `/api/show`'s modelfile FROM line now becomes the asset's content hash —
+  same weights = **one inventory row**, all tags listed as `alias` lines in
+  the Asset Details drawer. `FROM <model-name>` custom Modelfiles are left
+  untouched. Canonical ids are now weights-derived (`gguf:gemma4:Q4_K_M:
+  6dd7ac24` = the blob ollama actually loads).
+- **Running ollama instances now link to their asset** (reconcile tier 3
+  strips the `#suffix` from instance ids — the Model Details drawer shows
+  params/caps/est-tok-s for loaded ollama models too).
+- **Inventory management keys** (tab [1]/[2]):
+  - `D` delete with **two-press confirm** ("⚠ press D again within 6s") —
+    ollama tags via `DELETE /api/delete`, loose GGUFs unlinked from disk;
+    refuses to delete weights a running instance holds. Logged to the event
+    log.
+  - `P` pull/update for ollama tags — streams progress into the flash line,
+    final "pulled … (N GB)" on completion (no TUI corruption; the CLI
+    `kestrel pull` keeps its `\r` progress).
+
 ### UX round 8 — richer model/asset details
 
 - **Parameters**: `params` line in both drawers. GGUF sources in priority

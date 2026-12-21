@@ -391,11 +391,13 @@ fn draw_asset_drawer(
     if saved > 0 {
         lines.push(kv("dupes save", crate::ui::format::fmt_bytes(saved)));
     }
-    for r in asset.provider_refs.iter().take(3) {
-        lines.push(kv(
-            "ref",
-            format!("{}:{}", r.provider_id, r.local_ref),
-        ));
+    for r in asset.provider_refs.iter().take(4) {
+        let label = if r.kind == crate::model::ProviderKind::Ollama {
+            "alias"
+        } else {
+            "ref"
+        };
+        lines.push(kv(label, format!("{}:{}", r.provider_id, r.local_ref)));
     }
     lines.push(Line::from(""));
     // Contextual hint: which action key applies from here.
@@ -1134,7 +1136,7 @@ fn draw_hint(
     }
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            " j/k move  m models  / filter  s sort  ⏎ details  [1]+l/u load·unload  E free  p ping  c copy  r refresh  q quit",
+            " j/k move  m models  / filter  s sort  ⏎ details  [1]+l/u load·unload  D del·P pull  E free  p ping  c copy  r refresh  q quit",
             Style::new().fg(theme.dim),
         ))),
         area,

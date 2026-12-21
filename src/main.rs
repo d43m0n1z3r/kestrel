@@ -728,9 +728,15 @@ fn apply_ls_filters(
         .collect();
 
     // `--unique` (default) collapses shared assets across provider refs.
+    // `:unknown` ids are not content-derived — two distinct files can carry
+    // the same one (observed: both Ternary-Bonsai Q2_0 GGUFs collapsed to a
+    // single row), so they are never deduped here.
     if !filters.all_refs {
         let mut seen = std::collections::HashSet::new();
-        out.retain(|m| seen.insert(m.canonical_id.clone()));
+        out.retain(|m| {
+            m.canonical_id.contains(":unknown")
+                || seen.insert(m.canonical_id.clone())
+        });
     }
     out
 }
