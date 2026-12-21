@@ -189,6 +189,81 @@ pub fn evaluate(asset: &ModelAsset, ctx: u64, kv: KvQuant, parallel: u32,
     })
 }
 
+// ---------------------------------------------------------------------------
+// Decode-speed estimate (memory-bound ceiling)
+// ---------------------------------------------------------------------------
+
+/// Estimated decode throughput for one model on this machine's memory paths.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct SpeedEstimate {
+    /// Tokens/s fully GPU-resident. `None` when no GPU is present.
+    pub gpu_tok_s: Option<f64>,
+    /// Tokens/s CPU-only (system RAM path).
+    pub cpu_tok_s: f64,
+    /// Weight bytes assumed read per token (for the `est` label's honesty).
+    pub bytes_per_token: f64,
+}
+
+/// GPU memory bandwidth (theoretical, GB/s) from the card name.
+/// A deliberately small table — common cards only; anything unrecognized
+/// falls back to [`UNKNOWN_GPU_BANDWIDTH_GB_S`]. Laptop variants of the
+/// 4060/4070 use the 256-bit-bus numbers, not the desktop ones.
+fn gpu_bandwidth_bytes_s(name: &str) -> f64 {
+    let n = name.to_lowercase();
+    const GB: f64 = 1e9;
+    if n.contains("laptop") {
+        if n.contains("4060") || n.contains("4070") {
+            return 256.0 * GB;
+        }
+    }
+    const TABLE: &[(&str, f64)] = &[
+        ("4090", 1008.0), ("4080", 736.0), ("4070", 504.0), ("4060", 272.0), ("4050", 192.0),
+        ("3090", 936.0), ("3080", 760.0), ("3070", 448.0), ("3060", 360.0), ("3050", 224.0),
+        ("5090", 1792.0), ("5080", 960.0), ("5070", 672.0), ("5060", 416.0),
+        ("h100", 3350.0), ("a100", 1555.0), ("a10 ", 600.0), ("t4", 300.0), ("v100", 900.0),
+        ("apple m4", 120.0), ("apple m3", 102.0), ("apple m2", 100.0), ("apple m1", 68.0),
+    ];
+    for (needle, gbs) in TABLE {
+        if n.contains(needle) {
+            return gbs * GB;
+        }
+    }
+    UNKNOWN_GPU_BANDWIDTH_GB_S * GB
+}
+
+/// Bandwidth guess for GPUs not in the table (order-of-magnitude honest).
+const UNKNOWN_GPU_BANDWIDTH_GB_S: f64 = 200.0;
+/// Fraction of theoretical bandwidth llama.cpp decode actually reaches
+/// (memory-bound streaming: 60–80% on measured GPUs).
+const BANDWIDTH_EFFICIENCY: f64 = 0.7;
+/// Effective CPU-side weight-streaming bandwidth (dual-channel DDR4/DDR5
+/// laptop, incl. inference-kernel overheads — not the theoretical bus speed).
+const CPU_EFFECTIVE_BANDWIDTH_BYTES_S: f64 = 25.0e9;
+
+/// Decode tok/s ≈ effective memory bandwidth ÷ bytes touched per token.
+///
+/// Each decoded token streams the (quantized) weights once and writes one KV
+/// entry — that is the memory-bound ceiling for DENSE models. MoE models read
+/// only their active experts, so they beat this estimate; partial offload
+/// lands between the two numbers. Label it "est" in UIs.
+pub fn estimate_speed(asset: &ModelAsset, gpu: Option<&crate::model::Gpu>) -> SpeedEstimate {
+    // Weights once per token + one f16 KV entry written per token (single slot).
+    let layers = estimate_layers(asset.param_count_b);
+    let kv_per_token = kv_bytes_per_ctx_token(asset, KvQuant::F16, layers, 1);
+    let bytes_per_token = asset.apparent_bytes as f64 + kv_per_token.max(0.0);
+
+    let cpu_tok_s = if bytes_per_token > 0.0 {
+        CPU_EFFECTIVE_BANDWIDTH_BYTES_S / bytes_per_token
+    } else {
+        0.0
+    };
+    let gpu_tok_s = gpu.map(|g| {
+        let bw = gpu_bandwidth_bytes_s(&g.name) * BANDWIDTH_EFFICIENCY;
+        if bytes_per_token > 0.0 { bw / bytes_per_token } else { 0.0 }
+    });
+    SpeedEstimate { gpu_tok_s, cpu_tok_s, bytes_per_token }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,5 +451,38 @@ mod tests {
         let a = asset(Some(7.0), 4 * GB, None);
         let err = evaluate(&a, 0, KvQuant::F16, 1, GB, GB).unwrap_err();
         assert!(matches!(err, KestrelError::InvalidArgument(_)));
+    }
+
+    #[test]
+    fn speed_estimate_scales_with_weights_and_hardware() {
+        let mut a = asset(Some(9.0), 2_600_000_000, None);
+        let gpu4050 = crate::model::Gpu {
+            index: 0,
+            name: "NVIDIA GeForce RTX 4050 Laptop GPU".into(),
+            vram_used_bytes: 0,
+            vram_total_bytes: 6_141_000_000,
+            temperature_c: None,
+            power_watts: None,
+        };
+        let est = estimate_speed(&a, Some(&gpu4050));
+        // Laptop 4050: 0.7 × 192 GB/s ÷ ~2.6 GB/token ≈ 51 tok/s.
+        let gpu = est.gpu_tok_s.expect("gpu present");
+        assert!(gpu > 40.0 && gpu < 60.0, "gpu estimate {gpu}");
+        // CPU path: 25 GB/s ÷ 2.6 GB ≈ 9.6 tok/s.
+        assert!(est.cpu_tok_s > 7.0 && est.cpu_tok_s < 12.0, "cpu estimate {}", est.cpu_tok_s);
+
+        // Bigger weights → proportionally slower.
+        a.apparent_bytes = 5_200_000_000;
+        let half = estimate_speed(&a, Some(&gpu4050));
+        assert!((half.cpu_tok_s * 2.0 - est.cpu_tok_s).abs() < 0.2, "2× weights ≈ half speed");
+
+        // No GPU → None.
+        let no_gpu = estimate_speed(&a, None);
+        assert!(no_gpu.gpu_tok_s.is_none());
+
+        // Unknown GPU falls back to the table default (200 GB/s).
+        let mystery = crate::model::Gpu { name: "ZeroRacer 9000".into(), ..gpu4050 };
+        let m = estimate_speed(&a, Some(&mystery)).gpu_tok_s.unwrap();
+        assert!(m > 0.0 && m < gpu, "unknown card uses conservative default");
     }
 }

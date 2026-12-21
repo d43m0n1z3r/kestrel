@@ -264,6 +264,73 @@ fn draw_gauge_row(
 // Zone 2 — active models (+ detail drawer)
 // ---------------------------------------------------------------------------
 
+/// `9.2` → `"9.2B"`, `0.5` → `"0.5B"`, `235.0` → `"235B"` (billions of params).
+fn fmt_params(b: f64) -> String {
+    let s = if b >= 100.0 {
+        format!("{b:.0}")
+    } else if b >= 10.0 {
+        format!("{b:.1}")
+    } else {
+        format!("{b:.2}")
+    };
+    let s = if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        s.as_str()
+    };
+    format!("{s}B")
+}
+
+/// Human summary of what a model can do (modalities + learned capabilities).
+/// `None` when there is nothing beyond plain text.
+fn capability_summary(asset: &ModelAsset) -> Option<String> {
+    use crate::model::{ModelCapability as Cap, Modality};
+    let mut labels: Vec<&str> = Vec::new();
+    for cap in &asset.capabilities {
+        labels.push(match cap {
+            Cap::Tools => "tools",
+            Cap::Thinking => "thinking",
+            Cap::Fim => "fim",
+            Cap::JsonSchema => "json-schema",
+        });
+    }
+    for m in &asset.modalities {
+        labels.push(match m {
+            Modality::Vision => "vision",
+            Modality::AudioStt => "audio-in",
+            Modality::AudioTts => "audio-out",
+            Modality::Image => "image-gen",
+            Modality::Embed => "embed",
+            Modality::Rerank => "rerank",
+            Modality::Text => continue,
+        });
+    }
+    if labels.is_empty() {
+        None
+    } else {
+        Some(labels.join(" · "))
+    }
+}
+
+/// Decode-throughput estimate line: `~51 t/s GPU · ~10 t/s CPU (est)`.
+fn speed_line(asset: &ModelAsset, gpu: Option<&crate::model::Gpu>) -> Option<String> {
+    let est = crate::hw::fit::estimate_speed(asset, gpu);
+    if est.bytes_per_token <= 0.0 {
+        return None;
+    }
+    let fmt = |t: f64| {
+        if t >= 10.0 {
+            format!("~{:.0}", t)
+        } else {
+            format!("~{:.1}", t)
+        }
+    };
+    Some(match est.gpu_tok_s {
+        Some(g) => format!("{} t/s GPU · {} t/s CPU (est)", fmt(g), fmt(est.cpu_tok_s)),
+        None => format!("{} t/s CPU (est)", fmt(est.cpu_tok_s)),
+    })
+}
+
 /// Detail drawer body for a disk ASSET (Inventory / Storage tabs).
 fn draw_asset_drawer(
     frame: &mut ratatui::Frame,
@@ -271,10 +338,11 @@ fn draw_asset_drawer(
     asset: &ModelAsset,
     theme: &Theme,
     view: &super::ViewState,
+    gpu: Option<&crate::model::Gpu>,
 ) {
     let kv = |k: &str, v: String| {
         Line::from(vec![
-            Span::styled(format!(" {:<10}", k), Style::new().fg(theme.dim)),
+            Span::styled(format!(" {:<11}", k), Style::new().fg(theme.dim)),
             Span::raw(v),
         ])
     };
@@ -291,8 +359,32 @@ fn draw_asset_drawer(
     if let Some(f) = &asset.family {
         lines.push(kv("family", f.clone()));
     }
+    if let Some(b) = asset.param_count_b {
+        lines.push(kv("params", fmt_params(b)));
+    }
     if let Some(ctx) = asset.context_max {
         lines.push(kv("ctx max", fmt_ctx(ctx)));
+    }
+    if let Some(caps) = capability_summary(asset) {
+        lines.push(kv("caps", caps));
+    }
+    if asset.companion_files.iter().any(|c| c.kind == crate::model::CompanionKind::Mmproj)
+        && !asset.modalities.contains(&crate::model::Modality::Vision)
+    {
+        lines.push(kv("caps", "vision (mmproj)".into()));
+    }
+    if let Some(speed) = speed_line(asset, gpu) {
+        lines.push(kv("est tok/s", speed));
+    }
+    if let Some(ctx) = asset.context_max {
+        lines.push(kv(
+            "sub-agents",
+            format!(
+                "server `-np` slots · each gets {} of the {} ctx",
+                fmt_ctx((ctx / 4).max(1)),
+                fmt_ctx(ctx)
+            ),
+        ));
     }
     lines.push(kv("size", crate::ui::format::fmt_bytes(asset.apparent_bytes)));
     let saved = asset.apparent_bytes.saturating_sub(asset.unique_bytes);
@@ -622,7 +714,7 @@ fn draw_drawer(
             frame.render_widget(nothing(), inner);
             return;
         };
-        draw_asset_drawer(frame, inner, asset, theme, view);
+        draw_asset_drawer(frame, inner, asset, theme, view, snap.host.gpus.first());
         return;
     }
 
@@ -638,7 +730,7 @@ fn draw_drawer(
         .and_then(|id| snap.models.iter().find(|m| m.canonical_id == id));
     let kv = |k: &str, v: String| {
         Line::from(vec![
-            Span::styled(format!(" {:<10}", k), Style::new().fg(theme.dim)),
+            Span::styled(format!(" {:<11}", k), Style::new().fg(theme.dim)),
             Span::raw(v),
         ])
     };
@@ -647,7 +739,7 @@ fn draw_drawer(
     lines.push(kv("provider", inst.provider_id.clone()));
     let (glyph, color) = Theme::status_glyph_and_color(inst.state, theme);
     lines.push(Line::from(vec![
-        Span::styled(format!(" {:<10}", "state"), Style::new().fg(theme.dim)),
+        Span::styled(format!(" {:<11}", "state"), Style::new().fg(theme.dim)),
         Span::styled(
             format!("{glyph} {}", state_label(inst.state)),
             Style::new().fg(color),
@@ -681,6 +773,31 @@ fn draw_drawer(
         }
         if let Some(f) = &a.family {
             lines.push(kv("family", f.clone()));
+        }
+        if let Some(b) = a.param_count_b {
+            lines.push(kv("params", fmt_params(b)));
+        }
+        if let Some(caps) = capability_summary(a) {
+            lines.push(kv("caps", caps));
+        }
+        if let Some(speed) = speed_line(a, snap.host.gpus.first()) {
+            lines.push(kv("est tok/s", speed));
+        }
+        // "Sub-agents" = parallel serving slots; the context splits across
+        // them (llama-server `-np`, ollama's num_parallel).
+        let slots_sub = inst.slots_total.map(|t| {
+            let t = t.max(1) as u64;
+            let each = inst
+                .ctx_configured
+                .map(|c| c / t)
+                .or(a.context_max.map(|c| c / t));
+            match each {
+                Some(e) => format!("{t} slot(s) · ~{} ctx each", fmt_ctx(e.max(1))),
+                None => format!("{t} slot(s)"),
+            }
+        });
+        if let Some(s) = slots_sub {
+            lines.push(kv("sub-agents", s));
         }
     }
     lines.push(Line::from(""));

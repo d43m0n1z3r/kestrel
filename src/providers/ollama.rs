@@ -70,7 +70,13 @@ impl OllamaAdapter {
             }
         };
 
-        let assets = parse_tags_response(&tags.text().await.unwrap_or_default());
+        let mut assets = parse_tags_response(&tags.text().await.unwrap_or_default());
+
+        // /api/show per tag: ollama's own capability report (tools / vision /
+        // thinking), parameter count and native context — data the tags list
+        // doesn't carry. Best-effort with a short per-call timeout; failures
+        // leave the base asset untouched.
+        enrich_with_show(client, &self.host, &mut assets).await;
 
         // /api/ps → live instances
         let ps = client.get(format!("{}/api/ps", self.host)).send().await;
@@ -231,6 +237,113 @@ fn parse_tags_response(body: &str) -> Vec<ModelAsset> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// POST `/api/show` for each asset — fills capabilities, modalities, parameter
+/// count and native context from ollama's own model report. Sequential on
+/// purpose (local server, ~1 ms per call); any failure skips that asset.
+async fn enrich_with_show(client: &reqwest::Client, host: &str, assets: &mut [ModelAsset]) {
+    for asset in assets.iter_mut() {
+        let Some(name) = asset.provider_refs.first().map(|r| r.local_ref.clone()) else {
+            continue;
+        };
+        let body = format!("{{\"model\":{}}}", serde_json::to_string(&name).unwrap_or_default());
+        let Ok(resp) = client
+            .post(format!("{host}/api/show"))
+            .header("Content-Type", "application/json")
+            .timeout(Duration::from_secs(2))
+            .body(body)
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        if let Ok(v) = resp.json::<serde_json::Value>().await {
+            apply_show_info(asset, &v);
+        }
+    }
+}
+
+/// Merge one `/api/show` payload into an asset (pure, unit-tested).
+fn apply_show_info(asset: &mut ModelAsset, v: &serde_json::Value) {
+    use crate::model::{ModelCapability as Cap, Modality};
+
+    // capabilities: ["completion", "tools", "vision", "thinking", …]
+    if let Some(caps) = v.get("capabilities").and_then(|c| c.as_array()) {
+        for c in caps.iter().filter_map(|c| c.as_str()) {
+            match c {
+                "tools" => push_cap(asset, Cap::Tools),
+                "thinking" => push_cap(asset, Cap::Thinking),
+                "vision" => push_modality(asset, Modality::Vision),
+                "audio" => push_modality(asset, Modality::AudioStt),
+                _ => {}
+            }
+        }
+    }
+    // families containing "clip" indicate a vision projector.
+    if let Some(fams) = v.get("details").and_then(|d| d.get("families")).and_then(|f| f.as_array()) {
+        if fams.iter().filter_map(|f| f.as_str()).any(|f| f.eq_ignore_ascii_case("clip")) {
+            push_modality(asset, Modality::Vision);
+        }
+    }
+    // Parameter count, any of three shapes ollama versions expose:
+    // details.parameter_count (number), model_info.general.parameter_count
+    // (number), details.parameter_size ("4.3B" string).
+    if asset.param_count_b.is_none() {
+        let from_number = v
+            .get("details")
+            .and_then(|d| d.get("parameter_count"))
+            .and_then(|p| p.as_f64())
+            .or_else(|| {
+                v.get("model_info")
+                    .and_then(|m| m.get("general.parameter_count"))
+                    .and_then(|p| p.as_f64())
+            });
+        if let Some(p) = from_number {
+            if p > 0.0 {
+                asset.param_count_b = Some(p / 1e9);
+            }
+        } else if let Some(size) = v
+            .get("details")
+            .and_then(|d| d.get("parameter_size"))
+            .and_then(|p| p.as_str())
+        {
+            // "4.3B" / "640M" / "7B" → billions.
+            let num: f64 = size.trim_end_matches(|c: char| c.is_ascii_alphabetic()).parse().unwrap_or(0.0);
+            let billions = if size.to_lowercase().ends_with('m') { num / 1000.0 } else { num };
+            if billions > 0.0 {
+                asset.param_count_b = Some(billions);
+            }
+        }
+    }
+    // model_info: {"<arch>.context_length": N, "<arch>.embedding_length": …}
+    if asset.context_max.is_none() {
+        if let Some(info) = v.get("model_info").and_then(|m| m.as_object()) {
+            for (k, val) in info {
+                if k.ends_with(".context_length") {
+                    if let Some(n) = val.as_u64() {
+                        asset.context_max = Some(n);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn push_cap(asset: &mut ModelAsset, cap: crate::model::ModelCapability) {
+    if !asset.capabilities.contains(&cap) {
+        asset.capabilities.push(cap);
+    }
+}
+
+fn push_modality(asset: &mut ModelAsset, m: crate::model::Modality) {
+    if !asset.modalities.contains(&m) {
+        asset.modalities.push(m);
+    }
 }
 
 /// `/api/ps` payload → loaded instances (vram/ttl/context).
@@ -443,6 +556,78 @@ mod tests {
         assert_eq!(assets[0].apparent_bytes, 8_500_000_000);
         assert_eq!(assets[0].display_name, "qwen3:14b-q4_K_M");
         assert_eq!(assets[0].quantization.as_deref(), Some("Q4_K_M"));
+    }
+
+    #[test]
+    fn show_info_fills_capabilities_params_and_ctx() {
+        let mut a = build_asset("qwen3:14b", Some("sha256:aa11"), 8_500_000_000);
+        let v: serde_json::Value = serde_json::json!({
+            "capabilities": ["completion", "tools", "thinking"],
+            "details": {
+                "families": ["qwen3"],
+                "parameter_count": 8_030_202_880.0,
+                "quantization_level": "Q4_K_M"
+            },
+            "model_info": { "qwen3.context_length": 40_960 }
+        });
+        apply_show_info(&mut a, &v);
+        assert!(a.capabilities.contains(&crate::model::ModelCapability::Tools));
+        assert!(a.capabilities.contains(&crate::model::ModelCapability::Thinking));
+        assert!(!a.modalities.contains(&crate::model::Modality::Vision));
+        assert!((a.param_count_b.unwrap() - 8.030_202_880).abs() < 1e-6);
+        assert_eq!(a.context_max, Some(40_960));
+    }
+
+    #[test]
+    fn show_info_param_count_from_model_info_and_string() {
+        // Newer ollama: model_info.general.parameter_count (raw total).
+        let mut a = build_asset("nanbeige:4.3b", Some("sha256:dd44"), 3_700_000_000);
+        let v: serde_json::Value = serde_json::json!({
+            "model_info": {
+                "general.parameter_count": 4_169_800_704.0,
+                "nanbeige.context_length": 524_288
+            }
+        });
+        apply_show_info(&mut a, &v);
+        assert!((a.param_count_b.unwrap() - 4.169_800_704).abs() < 1e-6);
+
+        // Older ollama: details.parameter_size as a string.
+        let mut b = build_asset("gemma:4b", Some("sha256:ee55"), 4_600_000_000);
+        let v2: serde_json::Value = serde_json::json!({ "details": { "parameter_size": "9.2B" } });
+        apply_show_info(&mut b, &v2);
+        assert!((b.param_count_b.unwrap() - 9.2).abs() < 1e-9);
+
+        let mut c = build_asset("tiny:640m", Some("sha256:ff66"), 400_000_000);
+        let v3: serde_json::Value = serde_json::json!({ "details": { "parameter_size": "640M" } });
+        apply_show_info(&mut c, &v3);
+        assert!((c.param_count_b.unwrap() - 0.64).abs() < 1e-9);
+    }
+
+    #[test]
+    fn show_info_clip_family_and_vision_cap() {
+        let mut a = build_asset("qwen3-vl:4b", Some("sha256:bb22"), 4_000_000_000);
+        let v: serde_json::Value = serde_json::json!({
+            "capabilities": ["completion", "vision"],
+            "details": { "families": ["qwen3", "clip"] }
+        });
+        apply_show_info(&mut a, &v);
+        assert!(a.modalities.contains(&crate::model::Modality::Vision));
+        // vision capability but no tools
+        assert!(a.capabilities.is_empty());
+    }
+
+    #[test]
+    fn show_info_never_overwrites_richer_fields() {
+        let mut a = build_asset("m:1b", Some("sha256:cc33"), 1_000_000_000);
+        a.param_count_b = Some(1.1);
+        a.context_max = Some(8192);
+        let v: serde_json::Value = serde_json::json!({
+            "details": { "parameter_count": 999 },
+            "model_info": { "llama.context_length": 4096 }
+        });
+        apply_show_info(&mut a, &v);
+        assert_eq!(a.param_count_b, Some(1.1), "existing param count kept");
+        assert_eq!(a.context_max, Some(8192), "existing ctx kept");
     }
 
     #[test]

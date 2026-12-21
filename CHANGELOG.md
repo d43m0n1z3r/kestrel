@@ -4,6 +4,32 @@ All notable changes to this project will be documented in this file.
 
 ## [0.1.0] — 2026-12-21
 
+### UX round 8 — richer model/asset details
+
+- **Parameters**: `params` line in both drawers. GGUF sources in priority
+  order: `general.parameter_count` (raw), the hi/lo u32 pair, and now
+  `general.size_label` (`"4B"`/`"4.3B"`/`"8x7B"` → 56B; observed missing
+  parameter_count on Ternary-Bonsai Q2_0). Ollama models get theirs from
+  `/api/show` (`details.parameter_count`, `model_info.general.parameter_count`,
+  or the `"9.2B"`/`"640M"` string).
+- **Estimated decode speed**: `est tok/s ~111 t/s GPU · ~21 t/s CPU (est)` —
+  the memory-bound ceiling: effective memory bandwidth ÷ bytes touched per
+  token (weights + one KV entry). GPU bandwidth table for common
+  RTX 30/40/50, A100/H100/T4/V100 and Apple-M cards (laptop variants honored;
+  unknown cards fall back to a conservative 200 GB/s), 0.7 efficiency factor,
+  25 GB/s effective CPU path. Clearly labeled **est** — dense-model ceiling;
+  MoE reads only active experts and beats it, partial offload lands between.
+- **Capabilities & modalities**: `caps` line (tools · thinking · vision ·
+  audio-in · …). Two sources: GGUF headers (chat-template analysis for
+  tools/thinking/FIM/json-schema; `clip.*`/`vision`/`audio` metadata keys for
+  modalities) and ollama's own `/api/show` capability report. Verified live:
+  nanbeige `tools · thinking`, qwen3-vl `tools · vision`.
+- **Sub-agents honesty**: rendered as what it actually is — parallel serving
+  slots. Instance drawer: `sub-agents 4 slot(s) · ~64k ctx each` (ctx splits
+  across `-np` slots); asset drawer: `-np` slots share the native ctx.
+- **Model Details drawer gains**: params, caps, est tok/s (from the linked
+  asset + current GPU) alongside the measured tok/s.
+
 ### UX round 7 — honest load failures
 
 - **Loading onto an occupied port silently died**: with 9931 held by a running
