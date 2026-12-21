@@ -1,0 +1,568 @@
+//! TUI event loop — `SPEC.md` §6.B. Panic-safe terminal restore guard.
+//!
+//! Architecture (lag-free by construction):
+//! - **Data refresher task** scans providers + hardware in the background and
+//!   publishes `Snapshot`s over a channel — the render path *never* awaits a
+//!   scan, so keys are drawn immediately against the last known state.
+//!   Hardware rides the fast tick; provider/API probes ride a slower cadence
+//!   — and any `refresh.notified()` signal (`r`, or a finished action)
+//!   short-circuits the wait and forces an immediate **full** refresh.
+//! - **Dedicated input thread** polls crossterm every 30 ms and forwards
+//!   keycodes — input latency is ~1 frame, not one data tick.
+//! - **Render heartbeat** (250 ms) keeps TTL countdowns and flash messages
+//!   fresh between data refreshes.
+//!
+//! Keymap (SPEC §6.B footer): `j/k` move · `/` filter · `s` sort · `Enter`
+//! detail drawer · `l` load · `u` unload · `E` free-all · `p` ping · `c` copy ·
+//! `r` refresh · `m` focus models · `1-5` tabs · `Tab` focus · `q` quit.
+//! `l`/`u` operate on the Active selection OR the Inventory selection (tab 1)
+//! — unloaded models are only reachable through the Inventory list.
+
+pub mod format;
+pub mod render;
+pub mod theme;
+pub mod widgets;
+
+use crate::error::KestrelResult;
+use crate::model::Snapshot;
+use chrono::{DateTime, Utc};
+use ratatui::crossterm::event::{KeyCode, KeyEventKind};
+use render::Focus;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Mutable TUI session state — shared between the input handler and the
+/// spawned action tasks (flash messages) behind an `Arc<Mutex<…>>`.
+pub struct ViewState {
+    pub focus: Focus,
+    /// Zone-3 tab index, 0..`render::TAB_TITLES.len()`.
+    pub tab: usize,
+    /// `/` filter mode: keystrokes edit `filter` instead of dispatching verbs.
+    pub filtering: bool,
+    pub filter: String,
+    /// Selected row index into the *displayed* (sorted + filtered) active list.
+    pub selected: usize,
+    /// Selected row index into the Inventory tab's filtered asset list.
+    pub inv_selected: usize,
+    /// Sort key cycling with `s`.
+    pub sort: render::SortKey,
+    /// `Enter` toggles the right-hand detail drawer.
+    pub drawer_open: bool,
+    /// Transient footer message: (text, is_error, shown-until).
+    pub flash: Option<(String, bool, DateTime<Utc>)>,
+}
+
+impl ViewState {
+    fn new() -> Self {
+        Self {
+            focus: Focus::Models,
+            tab: 0,
+            filtering: false,
+            filter: String::new(),
+            selected: 0,
+            inv_selected: 0,
+            sort: render::SortKey::Vram,
+            drawer_open: false,
+            flash: None,
+        }
+    }
+
+    pub fn flash_ok(&mut self, msg: impl Into<String>) {
+        self.flash = Some((msg.into(), false, Utc::now() + chrono::Duration::seconds(4)));
+    }
+
+    pub fn flash_err(&mut self, msg: impl Into<String>) {
+        self.flash = Some((msg.into(), true, Utc::now() + chrono::Duration::seconds(6)));
+    }
+}
+
+type Shared<T> = Arc<Mutex<T>>;
+
+/// What one keypress asks the loop to do.
+enum Action {
+    None,
+    Quit,
+    Refresh,
+    /// Load an ollama tag (resolved from the active or inventory selection).
+    Load(String),
+    /// Unload an ollama tag.
+    Unload(String),
+    /// Free-all VRAM.
+    Free,
+}
+
+/// Run the interactive TUI until the user quits (`q` / Ctrl+C).
+pub async fn run(interval: Duration) -> KestrelResult<()> {
+    let no_color = std::env::var_os("NO_COLOR").is_some();
+    let theme = theme::Theme::detect(no_color);
+
+    use std::io::IsTerminal;
+    if !std::io::stdout().is_terminal() {
+        return Err(crate::error::KestrelError::Runtime(
+            "`top` requires an interactive terminal (stdout is not a TTY)".into(),
+        ));
+    }
+
+    let data: Shared<Option<Snapshot>> = Arc::new(Mutex::new(None));
+    let view: Shared<ViewState> = Arc::new(Mutex::new(ViewState::new()));
+
+    let (data_tx, mut data_rx) = tokio::sync::mpsc::unbounded_channel::<Snapshot>();
+    let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel::<KeyCode>();
+    let refresh = Arc::new(tokio::sync::Notify::new());
+
+    // ── Input thread: 30 ms crossterm poll → instant keystrokes ──────────
+    {
+        let tx = input_tx.clone();
+        std::thread::spawn(move || loop {
+            let ok = ratatui::crossterm::event::poll(Duration::from_millis(30)).unwrap_or(false);
+            if ok {
+                if let Ok(ratatui::crossterm::event::Event::Key(k)) =
+                    ratatui::crossterm::event::read()
+                {
+                    if k.kind == KeyEventKind::Press && tx.send(k.code).is_err() {
+                        break; // receiver dropped → TUI exiting
+                    }
+                }
+            }
+        });
+    }
+
+    // ── Refresher task: background scans; render path never blocks ───────
+    // Hardware rides the fast tick; provider/API probes ride a slower cadence
+    // (SPEC §6.B polling discipline). `refresh.notified()` (`r`, or a finished
+    // action) short-circuits the wait and forces an immediate FULL refresh —
+    // this is why `r` and post-load/unload updates feel instant.
+    {
+        let data_tx = data_tx.clone();
+        let refresh = refresh.clone();
+        let provider_cadence = interval.mul_f64(3.0).max(Duration::from_millis(1500));
+        tokio::spawn(async move {
+            let mut last: Snapshot = Snapshot::empty(Default::default());
+            let mut forced = true; // first iteration scans everything
+            let mut last_provider_scan = Instant::now() - provider_cadence;
+            loop {
+                // Hardware (fast path) — every iteration.
+                {
+                    let mut m = last.clone();
+                    match crate::hw::collector().collect_lean().await {
+                        Ok(hw) => m.host = hw.host,
+                        Err(e) => {
+                            if !m.warnings.iter().any(|w| w.starts_with("hw:")) {
+                                m.warnings.push(format!("hw: {e}"));
+                            }
+                        }
+                    }
+                    m.generated_at = Utc::now();
+                    let _ = data_tx.send(m.clone());
+                    last = m;
+                }
+
+                // Providers — on cadence OR when forced.
+                if forced || last_provider_scan.elapsed() >= provider_cadence {
+                    let (providers_out, models, loaded, warnings) = scan_providers().await;
+                    let mut m = last.clone();
+                    m.providers = providers_out;
+                    m.models = models;
+                    m.loaded = loaded;
+                    for w in &warnings {
+                        if !m.warnings.contains(w) {
+                            m.warnings.push(w.clone());
+                        }
+                    }
+                    m.generated_at = Utc::now();
+                    let _ = data_tx.send(m.clone());
+                    last = m;
+                    last_provider_scan = Instant::now();
+                }
+
+                // Wait for the next trigger; a notification short-circuits the
+                // sleep and forces a full scan next iteration.
+                forced = tokio::select! {
+                    _ = refresh.notified() => true,
+                    _ = tokio::time::sleep(interval) => false,
+                };
+            }
+        });
+    }
+    drop(data_tx);
+    drop(input_tx);
+
+    let mut terminal = ratatui::init();
+    let res = event_loop(
+        &mut terminal,
+        &theme,
+        &view,
+        &data,
+        &mut input_rx,
+        &mut data_rx,
+        refresh,
+    )
+    .await;
+    ratatui::restore(); // panic-safe restore: shell never left corrupted
+    res
+}
+
+async fn event_loop(
+    terminal: &mut ratatui::DefaultTerminal,
+    theme: &theme::Theme,
+    view: &Shared<ViewState>,
+    data: &Shared<Option<Snapshot>>,
+    input_rx: &mut tokio::sync::mpsc::UnboundedReceiver<KeyCode>,
+    data_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Snapshot>,
+    refresh: Arc<tokio::sync::Notify>,
+) -> KestrelResult<()> {
+    // 250 ms heartbeat: TTL countdown + flash expiry redraw between scans.
+    let mut heartbeat = tokio::time::interval(Duration::from_millis(250));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    draw_frame(terminal, view, data, theme)?;
+
+    loop {
+        tokio::select! {
+            Some(code) = input_rx.recv() => {
+                match handle_key(view, data, code) {
+                    Action::Quit => return Ok(()),
+                    Action::None => {}
+                    Action::Refresh => refresh.notify_one(),
+                    Action::Load(tag) => {
+                        let view = view.clone();
+                        let refresh = refresh.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let cfg = crate::config::Config::load();
+                            let rt = match tokio::runtime::Runtime::new() {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    view.lock().unwrap().flash_err(format!("load: {e}"));
+                                    return;
+                                }
+                            };
+                            match rt.block_on(crate::ops::lifecycle::load_model(
+                                &cfg, None, &tag, None, None,
+                            )) {
+                                Ok(msg) => view.lock().unwrap().flash_ok(msg),
+                                Err(e) => view.lock().unwrap().flash_err(format!("load: {e}")),
+                            }
+                            refresh.notify_one();
+                        });
+                    }
+                    Action::Unload(tag) => {
+                        let view = view.clone();
+                        let refresh = refresh.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let cfg = crate::config::Config::load();
+                            let rt = match tokio::runtime::Runtime::new() {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    view.lock().unwrap().flash_err(format!("unload: {e}"));
+                                    return;
+                                }
+                            };
+                            match rt.block_on(crate::ops::lifecycle::unload_model(&cfg, &tag, None)) {
+                                Ok(n) => view
+                                    .lock()
+                                    .unwrap()
+                                    .flash_ok(format!("unloaded {n} instance(s) of `{tag}`")),
+                                Err(e) => view.lock().unwrap().flash_err(format!("unload: {e}")),
+                            }
+                            refresh.notify_one();
+                        });
+                    }
+                    Action::Free => {
+                        let view = view.clone();
+                        let refresh = refresh.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let rt = match tokio::runtime::Runtime::new() {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    view.lock().unwrap().flash_err(format!("free: {e}"));
+                                    return;
+                                }
+                            };
+                            match rt.block_on(crate::ops::lifecycle::free_reclaim(None)) {
+                                Ok((vram, n, elapsed)) => view.lock().unwrap().flash_ok(format!(
+                                    "Reclaimed ~{:.1} GB VRAM in {:.1}s ({n} evicted)",
+                                    vram as f64 / 1e9,
+                                    elapsed.as_secs_f64()
+                                )),
+                                Err(e) => view.lock().unwrap().flash_err(format!("free: {e}")),
+                            }
+                            refresh.notify_one();
+                        });
+                    }
+                }
+            }
+            Some(snap) = data_rx.recv() => {
+                *data.lock().unwrap() = Some(snap);
+            }
+            _ = heartbeat.tick() => {} // redraw for TTL/flash freshness
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+        }
+        draw_frame(terminal, view, data, theme)?;
+    }
+}
+
+fn draw_frame(
+    terminal: &mut ratatui::DefaultTerminal,
+    view: &Shared<ViewState>,
+    data: &Shared<Option<Snapshot>>,
+    theme: &theme::Theme,
+) -> KestrelResult<()> {
+    let view_guard = view.lock().unwrap();
+    let snap_guard = data.lock().unwrap();
+    if let Some(snap) = snap_guard.as_ref() {
+        terminal.draw(|frame| {
+            render::draw(frame, snap, theme, &view_guard, Utc::now());
+        })?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Key dispatch
+// ---------------------------------------------------------------------------
+
+/// Key dispatch. Pure/sync — async side effects come back as `Action`s.
+fn handle_key(view: &Shared<ViewState>, data: &Shared<Option<Snapshot>>, code: KeyCode) -> Action {
+    use KeyCode as K;
+
+    let mut view = view_arc_lock(view);
+    if view.filtering {
+        return match code {
+            K::Enter | K::Esc => {
+                view.filtering = false;
+                Action::None
+            }
+            K::Backspace => {
+                view.filter.pop();
+                Action::None
+            }
+            K::Char(c) => {
+                view.filter.push(c);
+                Action::None
+            }
+            _ => Action::None,
+        };
+    }
+
+    let snap = data.lock().unwrap();
+    let snap = snap.as_ref();
+    // Two displayed lists; which owns j/k + `l`/`u` depends on focus/tab.
+    let list: Vec<crate::model::LoadedInstance> = match snap {
+        Some(s) => render::display_list(s, &view),
+        None => Vec::new(),
+    };
+    let inventory: Vec<crate::model::ModelAsset> = match snap {
+        Some(s) => render::display_inventory(s, &view),
+        None => Vec::new(),
+    };
+    let inventory_focus = view.focus == Focus::Tabs && view.tab == 0;
+
+    match code {
+        K::Char('q') | K::Esc => Action::Quit,
+        K::Char('j') | K::Down => {
+            if inventory_focus {
+                view.inv_selected += 1;
+            } else {
+                view.selected += 1;
+            }
+            clamp_selection(&mut view, list.len(), inventory.len(), inventory_focus);
+            Action::None
+        }
+        K::Char('k') | K::Up => {
+            if inventory_focus {
+                view.inv_selected = view.inv_selected.saturating_sub(1);
+            } else {
+                view.selected = view.selected.saturating_sub(1);
+            }
+            Action::None
+        }
+        K::Char('g') | K::Home => {
+            if inventory_focus {
+                view.inv_selected = 0;
+            } else {
+                view.selected = 0;
+            }
+            Action::None
+        }
+        K::Char('G') | K::End => {
+            if inventory_focus {
+                view.inv_selected = inventory.len().saturating_sub(1);
+            } else {
+                view.selected = list.len().saturating_sub(1);
+            }
+            Action::None
+        }
+        K::Char('m') => {
+            view.focus = Focus::Models;
+            Action::None
+        }
+        K::Tab => {
+            view.focus = match view.focus {
+                Focus::Header => Focus::Models,
+                Focus::Models => Focus::Tabs,
+                Focus::Tabs => Focus::Header,
+            };
+            Action::None
+        }
+        K::Enter | K::Char('d') => {
+            view.drawer_open = !view.drawer_open;
+            Action::None
+        }
+        K::Char('/') => {
+            view.filtering = true;
+            Action::None
+        }
+        K::Char('s') => {
+            view.sort = match view.sort {
+                render::SortKey::Name => render::SortKey::Vram,
+                render::SortKey::Vram => render::SortKey::Tps,
+                render::SortKey::Tps => render::SortKey::Name,
+            };
+            view.selected = 0;
+            Action::None
+        }
+        K::Char(c @ '1'..='5') => {
+            view.tab = (c as u8 - b'1') as usize;
+            view.focus = Focus::Tabs;
+            Action::None
+        }
+        K::Char('r') => Action::Refresh,
+        K::Char('c') => {
+            if let Some(inst) = list.get(view.selected) {
+                let id = ollama_tag(inst).unwrap_or_else(|| inst.instance_id.clone());
+                // OSC 52: clipboard write without any external dependency.
+                print!("\x1b]52;c;{}\x07", widgets::osc52_copy(&id));
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+                view.flash_ok(format!("copied `{id}` to clipboard"));
+            }
+            Action::None
+        }
+        // `l`/`u` operate on the Active selection OR the Inventory selection —
+        // unloaded models are only reachable through Inventory (tab 1).
+        K::Char('l') => {
+            let target = if inventory_focus {
+                inventory
+                    .get(view.inv_selected)
+                    .and_then(ollama_tag_of_asset)
+            } else {
+                list.get(view.selected).and_then(ollama_tag)
+            };
+            match target {
+                Some(tag) => Action::Load(tag),
+                None => {
+                    view.flash_err("load: selection is not an ollama model (unsupported provider)");
+                    Action::None
+                }
+            }
+        }
+        K::Char('u') => {
+            let target = if inventory_focus {
+                inventory
+                    .get(view.inv_selected)
+                    .and_then(ollama_tag_of_asset)
+            } else {
+                list.get(view.selected).and_then(ollama_tag)
+            };
+            match target {
+                Some(tag) => Action::Unload(tag),
+                None => {
+                    view.flash_err("unload: selection is not an ollama model (unsupported provider)");
+                    Action::None
+                }
+            }
+        }
+        K::Char('E') => Action::Free,
+        K::Char('p') => {
+            if let Some(snap) = snap {
+                let summary = snap
+                    .providers
+                    .iter()
+                    .map(|p| format!("{} {}", p.id, format!("{:?}", p.status).to_lowercase()))
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                let degraded = snap
+                    .providers
+                    .iter()
+                    .any(|p| p.status != crate::model::ProviderStatus::Running);
+                if degraded {
+                    view.flash_err(format!("ping: {summary}"));
+                } else {
+                    view.flash_ok(format!("ping: {summary}"));
+                }
+            }
+            Action::None
+        }
+        _ => Action::None,
+    }
+}
+
+fn view_arc_lock(view: &Shared<ViewState>) -> std::sync::MutexGuard<'_, ViewState> {
+    view.lock().unwrap()
+}
+
+/// Clamp whichever selection the current focus owns.
+fn clamp_selection(
+    view: &mut ViewState,
+    list_len: usize,
+    inv_len: usize,
+    inventory_focus: bool,
+) {
+    if inventory_focus {
+        if inv_len == 0 {
+            view.inv_selected = 0;
+        } else {
+            view.inv_selected = view.inv_selected.min(inv_len - 1);
+        }
+    } else if list_len == 0 {
+        view.selected = 0;
+    } else {
+        view.selected = view.selected.min(list_len - 1);
+    }
+}
+
+/// Ollama tag from an instance id (`ollama:qwen2.5:0.5b#<hash>` → the tag).
+fn ollama_tag(inst: &crate::model::LoadedInstance) -> Option<String> {
+    let rest = inst.instance_id.strip_prefix("ollama:")?;
+    Some(match rest.split_once('#') {
+        Some((tag, _)) => tag.to_string(),
+        None => rest.to_string(),
+    })
+}
+
+/// Ollama tag for a disk asset (from its provider refs) — used by the
+/// Inventory tab, which is how unloaded models become loadable.
+fn ollama_tag_of_asset(asset: &crate::model::ModelAsset) -> Option<String> {
+    asset
+        .provider_refs
+        .iter()
+        .find(|r| r.kind == crate::model::ProviderKind::Ollama)
+        .map(|r| r.local_ref.clone())
+}
+
+/// Provider-side scan only (used by the slow refresher cadence).
+async fn scan_providers() -> (
+    Vec<crate::model::Provider>,
+    Vec<crate::model::ModelAsset>,
+    Vec<crate::model::LoadedInstance>,
+    Vec<String>,
+) {
+    let cfg = crate::config::Config::load();
+    let mut providers_out = Vec::new();
+    let mut models = Vec::new();
+    let mut loaded = Vec::new();
+    let mut warnings = Vec::new();
+    for adapter in crate::providers::registry(&cfg) {
+        match adapter.scan().await {
+            Ok(scan) => {
+                if let Some(p) = scan.provider {
+                    providers_out.push(p);
+                }
+                models.extend(scan.assets);
+                loaded.extend(scan.loaded);
+            }
+            Err(e) => warnings.push(format!("{}: {e}", adapter.id())),
+        }
+    }
+    let report = crate::reconcile::reconcile(models, loaded);
+    (providers_out, report.models, report.loaded, warnings)
+}

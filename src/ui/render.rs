@@ -1,0 +1,1008 @@
+//! 3-zone adaptive TUI layout — `SPEC.md` §6.B, premium pass.
+//!
+//! Zone 1: header block (title bar with GPU/temp/power, VRAM + RAM gauges,
+//! per-provider VRAM breakdown, throughput, warnings/flash). Zone 2: active
+//! models table with row selection, sort indicator and (toggleable) detail
+//! drawer on the right. Zone 3: tabbed bottom zone (Inventory / Storage &
+//! Dupes / Slots / GPUs & PIDs / Logs) with a live key-hint footer that doubles
+//! as the action-flash area.
+//!
+//! `draw` is deterministic: all time flows through the explicit `now` arg.
+
+use chrono::{DateTime, Utc};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::symbols::border;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState};
+
+use crate::model::{LoadedInstance, ModelAsset, Snapshot};
+use crate::ui::theme::Theme;
+use crate::ui::widgets::SegmentedBar;
+
+/// Which zone owns keyboard focus (border highlight + input routing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Header,
+    Models,
+    Tabs,
+}
+
+/// Zone-3 tab titles — `SPEC.md` §6.B mock.
+pub const TAB_TITLES: [&str; 5] = [
+    "Inventory",
+    "Storage & Dupes",
+    "Slots",
+    "GPUs & PIDs",
+    "Logs",
+];
+
+/// Active-table sort key — cycles with `s`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortKey {
+    Name,
+    Vram,
+    Tps,
+}
+
+impl SortKey {
+    /// Title annotation for the active sort.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Vram => "vram",
+            Self::Tps => "tok/s",
+        }
+    }
+}
+
+/// The displayed (sorted + filtered) instance list — shared by the renderer
+/// and the key dispatcher so selection indices always agree.
+pub fn display_list(snap: &Snapshot, view: &super::ViewState) -> Vec<LoadedInstance> {
+    let mut list: Vec<LoadedInstance> = snap
+        .loaded
+        .iter()
+        .filter(|i| {
+            let f = view.filter.trim().to_lowercase();
+            f.is_empty()
+                || i.instance_id.to_lowercase().contains(&f)
+                || i
+                    .model_asset_id
+                    .as_deref()
+                    .is_some_and(|a| a.to_lowercase().contains(&f))
+                || i
+                    .endpoint_url
+                    .as_deref()
+                    .is_some_and(|e| e.to_lowercase().contains(&f))
+        })
+        .cloned()
+        .collect();
+    sort_loaded(&mut list, view.sort);
+    list
+}
+
+/// The Inventory tab's filtered asset list (stable order), shared by the
+/// renderer and the key dispatcher — `l` loads from here.
+pub fn display_inventory(snap: &Snapshot, view: &super::ViewState) -> Vec<ModelAsset> {
+    let f = view.filter.trim().to_lowercase();
+    snap.models
+        .iter()
+        .filter(|m| {
+            f.is_empty()
+                || m.canonical_id.to_lowercase().contains(&f)
+                || m.display_name.to_lowercase().contains(&f)
+        })
+        .cloned()
+        .collect()
+}
+
+/// In-place sort: `Name` asc, `Vram` desc (biggest first), `Tps` desc.
+pub fn sort_loaded(list: &mut [LoadedInstance], key: SortKey) {
+    match key {
+        SortKey::Name => list.sort_by(|a, b| a.instance_id.cmp(&b.instance_id)),
+        SortKey::Vram => list.sort_by(|a, b| b.vram_bytes.cmp(&a.vram_bytes)),
+        SortKey::Tps => list.sort_by(|a, b| {
+            b.gen_tps
+                .unwrap_or(0.0)
+                .partial_cmp(&a.gen_tps.unwrap_or(0.0))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        }),
+    }
+}
+
+/// Render one full frame. `now` is injected so rendering stays pure and
+/// unit-testable.
+pub fn draw(
+    frame: &mut ratatui::Frame,
+    snap: &Snapshot,
+    theme: &Theme,
+    view: &super::ViewState,
+    now: DateTime<Utc>,
+) {
+    let area = frame.area();
+    let hint_h: u16 = if area.height >= 24 { 1 } else { 0 };
+    let rows = snap
+        .loaded
+        .len()
+        .min(area.height.saturating_sub(6 + hint_h + 4) as usize)
+        as u16;
+    let models_h = (3 + rows).max(4).min(area.height);
+
+    // Gauge row: three bordered boxes in ONE row (GPU · CPU · MEM), stacking
+    // vertically on narrow terminals (<72 cols) so they stay readable.
+    let strip_h: u16 = 1;
+    let [gauges_z, strip_z, middle_z, rest_z] = Layout::vertical([
+        Constraint::Length(4),
+        Constraint::Length(strip_h),
+        Constraint::Length(models_h),
+        Constraint::Min(0),
+    ])
+    .areas::<4>(area);
+
+    let [tabs_z, hint_z] = Layout::vertical([Constraint::Min(0), Constraint::Length(hint_h)])
+        .areas::<2>(rest_z);
+
+    draw_gauge_row(frame, gauges_z, snap, theme, view, now);
+    draw_status_strip(frame, strip_z, snap, theme, view, now);
+    draw_middle(frame, middle_z, snap, theme, view, now);
+    draw_tabs_zone(frame, tabs_z, snap, theme, view.filter.trim(), view, view.tab);
+    if hint_h > 0 {
+        draw_hint(frame, hint_z, theme, view, now);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Zone 1 — gauge row (GPU · CPU · MEM, responsive boxes)
+// ---------------------------------------------------------------------------
+
+/// One bordered gauge box: `title` + a segmented bar + a numeric line.
+fn gauge_box(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    theme: &Theme,
+    title: String,
+    used: u64,
+    total: u64,
+    sub: String,
+    accent: ratatui::style::Color,
+) {
+    if area.width < 10 || area.height == 0 {
+        return;
+    }
+    let block = Block::bordered()
+        .border_set(border::ROUNDED)
+        .title(Span::styled(format!(" {title} "), Style::new().fg(accent).bold()))
+        .border_style(Style::new().fg(accent));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height < 2 || inner.width < 8 {
+        return;
+    }
+    let [bar_l, num_l] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)])
+        .areas::<2>(inner);
+    let bar_w = (inner.width as u64).saturating_sub(2) as u16;
+    let bar = SegmentedBar::new(used, total, bar_w).render_to_string();
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(bar, Style::new().fg(accent)))),
+        bar_l,
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            format!(" {}", truncate(&sub, inner.width as usize - 2)),
+            Style::new().fg(theme.label),
+        ))),
+        num_l,
+    );
+}
+
+/// The responsive gauge row: GPU (VRAM) · CPU · MEM — one row of boxes on wide
+/// terminals, stacked on narrow ones (<72 cols).
+fn draw_gauge_row(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    snap: &Snapshot,
+    theme: &Theme,
+    _view: &super::ViewState,
+    _now: DateTime<Utc>,
+) {
+    if area.height == 0 {
+        return;
+    }
+    let gpu = snap.host.gpus.first();
+    let gpu_used = gpu.map(|g| g.vram_used_bytes).unwrap_or(0);
+    let gpu_total = gpu.map(|g| g.vram_total_bytes).unwrap_or(0);
+    let gpu_name = gpu.map(|g| truncate(&g.name, 18)).unwrap_or_else(|| "none".into());
+    let vram_sub = format!(
+        "{}/{} · {}",
+        fmt_gb(gpu_used),
+        fmt_gb(gpu_total),
+        gpu.and_then(|g| g.temperature_c).map(|t| format!("{t}°C")).unwrap_or_else(|| "-".into()),
+    );
+    let cpu_pct = snap.host.cpu_usage_pct;
+    let mem_sub = format!("{}/{}", fmt_gb(snap.host.ram_used_bytes), fmt_gb(snap.host.ram_total_bytes));
+
+    if area.width < 72 {
+        let rows = area.height / 3;
+        let [gpu_z, cpu_z, mem_z] = Layout::vertical([
+            Constraint::Length(rows),
+            Constraint::Length(rows),
+            Constraint::Length(area.height.saturating_sub(rows * 2)),
+        ]).areas::<3>(area);
+        gauge_box(frame, gpu_z, theme, format!("GPU · {gpu_name}"), gpu_used, gpu_total, vram_sub, theme.provider_color("llama.cpp"));
+        gauge_box(frame, cpu_z, theme, "CPU".into(), (cpu_pct as u64).min(100), 100, format!("{cpu_pct:.0}% system-wide"), theme.provider_color("vllm"));
+        gauge_box(frame, mem_z, theme, "MEM".into(), snap.host.ram_used_bytes, snap.host.ram_total_bytes, mem_sub, theme.provider_color("hf"));
+        return;
+    }
+
+    let [gpu_z, cpu_z, mem_z] = Layout::horizontal([
+        Constraint::Percentage(42),
+        Constraint::Percentage(24),
+        Constraint::Percentage(34),
+    ]).areas::<3>(area);
+    let gpu_sub = format!(
+        "{}/{} · {} · {}",
+        fmt_gb(gpu_used),
+        fmt_gb(gpu_total),
+        gpu.and_then(|g| g.temperature_c).map(|t| format!("{t}°C")).unwrap_or_else(|| "-".into()),
+        gpu.and_then(|g| g.power_watts).map(|w| format!("{w}W")).unwrap_or_else(|| "-".into()),
+    );
+    gauge_box(frame, gpu_z, theme, format!("GPU · {gpu_name}"), gpu_used, gpu_total, gpu_sub, theme.provider_color("llama.cpp"));
+    gauge_box(frame, cpu_z, theme, "CPU".into(), (cpu_pct as u64).min(100), 100, format!("{cpu_pct:.0}% system-wide"), theme.provider_color("vllm"));
+    gauge_box(frame, mem_z, theme, "MEM".into(), snap.host.ram_used_bytes, snap.host.ram_total_bytes, mem_sub, theme.provider_color("hf"));
+}
+
+// ---------------------------------------------------------------------------
+// Zone 2 — active models (+ detail drawer)
+// ---------------------------------------------------------------------------
+
+/// Slim strip under the gauges: provider VRAM breakdown + throughput (left),
+/// flash/warnings (right).
+fn draw_status_strip(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    snap: &Snapshot,
+    theme: &Theme,
+    view: &super::ViewState,
+    now: DateTime<Utc>,
+) {
+    if area.height == 0 {
+        return;
+    }
+    let [left_z, right_z] = Layout::horizontal([
+        Constraint::Percentage(55),
+        Constraint::Percentage(45),
+    ])
+    .areas::<2>(area);
+
+    // Left: per-provider VRAM + total throughput.
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut per_provider: Vec<(String, u64)> = Vec::new();
+    for inst in &snap.loaded {
+        if !order.contains(&inst.provider_id) {
+            order.push(inst.provider_id.clone());
+            per_provider.push((inst.provider_id.clone(), 0));
+        }
+        if let Some(entry) = per_provider.iter_mut().find(|(id, _)| *id == inst.provider_id) {
+            entry.1 = entry.1.saturating_add(inst.vram_bytes);
+        }
+    }
+    for (i, (pid, bytes)) in per_provider.iter().enumerate() {
+        let label = snap
+            .providers
+            .iter()
+            .find(|p| &p.id == pid || pid.starts_with(&format!("{}:", p.id)))
+            .map(|p| p.kind.label())
+            .unwrap_or("custom");
+        if i > 0 {
+            spans.push(Span::styled(" · ", Style::new().fg(theme.dim)));
+        }
+        spans.push(Span::styled(
+            format!("{label} {}", fmt_g(*bytes)),
+            Style::new().fg(theme.provider_color(label)),
+        ));
+    }
+    let tps: f64 = snap.loaded.iter().filter_map(|l| l.gen_tps).sum();
+    if tps > 0.0 {
+        spans.push(Span::styled(
+            format!("   ⚡ {tps:.1} t/s"),
+            Style::new().fg(theme.ok).bold(),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), left_z);
+
+    // Right: flash > warnings > healthy.
+    let flash_span = view.flash.as_ref().and_then(|(msg, is_err, until)| {
+        (*until > now).then(|| {
+            let color = if *is_err { theme.err } else { theme.ok };
+            Span::styled(format!("◆ {msg}"), Style::new().fg(color).bold())
+        })
+    });
+    let right = match flash_span {
+        Some(span) => Line::from(vec![Span::raw(" "), span]),
+        None => {
+            if snap.warnings.is_empty() {
+                Line::from(Span::styled("all providers healthy", Style::new().fg(theme.dim)))
+            } else {
+                let joined = snap
+                    .warnings
+                    .iter()
+                    .take(2)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                Line::from(Span::styled(format!("⚠ {joined}"), Style::new().fg(theme.warn)))
+            }
+        }
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(right).alignment(ratatui::layout::Alignment::Right)),
+        right_z,
+    );
+}
+
+fn draw_middle(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    snap: &Snapshot,
+    theme: &Theme,
+    view: &super::ViewState,
+    now: DateTime<Utc>,
+) {
+    if area.height == 0 || area.width < 20 {
+        return;
+    }
+    if view.drawer_open && area.width >= 80 {
+        let [models_z, drawer_z] = Layout::horizontal([
+            Constraint::Min(40),
+            Constraint::Length(36),
+        ])
+        .areas::<2>(area);
+        draw_active_models(frame, models_z, snap, theme, view, now);
+        draw_drawer(frame, drawer_z, snap, theme, view, now);
+    } else {
+        draw_active_models(frame, area, snap, theme, view, now);
+    }
+}
+
+fn draw_active_models(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    snap: &Snapshot,
+    theme: &Theme,
+    view: &super::ViewState,
+    now: DateTime<Utc>,
+) {
+    if area.height == 0 {
+        return;
+    }
+    let list = display_list(snap, view);
+    let filter_note = if view.filtering {
+        format!("  · /{}▏", view.filter)
+    } else if !view.filter.is_empty() {
+        format!("  · /{}", view.filter)
+    } else {
+        String::new()
+    };
+    let title = format!(
+        " Active Models ({})  ·  sort: {}{filter_note} ",
+        list.len(),
+        view.sort.label()
+    );
+    let focused = view.focus == Focus::Models;
+    let block = Block::bordered()
+        .border_set(border::ROUNDED)
+        .title(Span::styled(
+            title,
+            Style::new().fg(if focused { theme.ok } else { theme.label }),
+        ))
+        .border_style(Style::new().fg(if focused { theme.ok } else { theme.border }));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width < 8 {
+        return;
+    }
+
+    let header = Row::new([
+        Cell::from("MODEL"),
+        Cell::from("PROV"),
+        Cell::from("STATE"),
+        Cell::from("VRAM"),
+        Cell::from("GPU%"),
+        Cell::from("CTX"),
+        Cell::from("SLOTS"),
+        Cell::from("TOK/S"),
+        Cell::from("TTL"),
+    ])
+    .style(Style::new().fg(theme.dim).add_modifier(Modifier::BOLD));
+
+    let rows = list.iter().map(|inst| loaded_row(inst, snap, theme, now));
+    let widths = [
+        Constraint::Min(10),
+        Constraint::Length(10),
+        Constraint::Length(9),
+        Constraint::Length(7),
+        Constraint::Length(6),
+        Constraint::Length(8),
+        Constraint::Length(6),
+        Constraint::Length(6),
+        Constraint::Length(5),
+    ];
+    let table = Table::new(rows, widths)
+        .header(header)
+        .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED))
+        .block(Block::default());
+    let mut state = TableState::default().with_selected(Some(view.selected));
+    frame.render_stateful_widget(table, inner, &mut state);
+}
+
+fn loaded_row(inst: &LoadedInstance, snap: &Snapshot, theme: &Theme, now: DateTime<Utc>) -> Row<'static> {
+    let model_name = user_facing_name(inst, snap);
+    let prov_label = snap
+        .providers
+        .iter()
+        .find(|p| p.id == inst.provider_id)
+        .map(|p| p.kind.label().to_string())
+        .unwrap_or_else(|| inst.provider_id.clone());
+    let (glyph, color) = Theme::status_glyph_and_color(inst.state, theme);
+    let state = format!("{glyph} {}", state_label(inst.state));
+    let gpu_pct = inst
+        .gpu_split_pct
+        .map(|p| format!("{:.0}%", p))
+        .unwrap_or_else(|| "-".into());
+    let ctx = inst.ctx_configured.map(fmt_ctx).unwrap_or_else(|| "-".into());
+    let slots = match (inst.slots_busy, inst.slots_total) {
+        (Some(b), Some(t)) => format!("{b}/{t}"),
+        _ => "-".to_string(),
+    };
+    let tps = inst.gen_tps.map(|t| format!("{t:.1}")).unwrap_or_else(|| "-".into());
+    Row::new([
+        Cell::from(truncate(&model_name, 30)),
+        Cell::from(prov_label.clone()).style(Style::new().fg(theme.provider_color(&prov_label))),
+        Cell::from(state).style(Style::new().fg(color)),
+        Cell::from(fmt_g(inst.vram_bytes)),
+        Cell::from(gpu_pct),
+        Cell::from(ctx),
+        Cell::from(slots),
+        Cell::from(tps),
+        Cell::from(fmt_ttl(inst.keep_alive_expires_at, now)),
+    ])
+}
+
+/// `ollama:<tag>#<hash>` → `<tag>` (the user-facing model name).
+fn ollama_tag_of(inst: &LoadedInstance) -> Option<String> {
+    let rest = inst.instance_id.strip_prefix("ollama:")?;
+    Some(match rest.split_once('#') {
+        Some((tag, _)) => tag.to_string(),
+        None => rest.to_string(),
+    })
+}
+
+/// Best human-facing name for a table row / drawer title:
+/// ollama tag > linked asset display name > path stem > raw instance id.
+fn user_facing_name(inst: &LoadedInstance, snap: &Snapshot) -> String {
+    if let Some(tag) = ollama_tag_of(inst) {
+        return tag;
+    }
+    if let Some(id) = &inst.model_asset_id {
+        if let Some(a) = snap.models.iter().find(|m| &m.canonical_id == id) {
+            return a.display_name.clone();
+        }
+    }
+    if let Some(path) = inst.instance_id.strip_prefix("path:") {
+        if let Some(stem) = std::path::Path::new(path).file_stem() {
+            return stem.to_string_lossy().into_owned();
+        }
+    }
+    inst.instance_id.clone()
+}
+
+/// Right-hand detail drawer for the selected instance (toggle with `Enter`).
+fn draw_drawer(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    snap: &Snapshot,
+    theme: &Theme,
+    view: &super::ViewState,
+    now: DateTime<Utc>,
+) {
+    let list = display_list(snap, view);
+    let block = Block::bordered()
+        .border_set(border::ROUNDED)
+        .title(Span::styled(
+            " Details ",
+            Style::new().fg(theme.label).bold(),
+        ))
+        .border_style(Style::new().fg(theme.border));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width < 12 {
+        return;
+    }
+
+    let Some(inst) = list.get(view.selected) else {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                " nothing selected",
+                Style::new().fg(theme.dim),
+            ))),
+            inner,
+        );
+        return;
+    };
+
+    let asset = inst
+        .model_asset_id
+        .as_deref()
+        .and_then(|id| snap.models.iter().find(|m| m.canonical_id == id));
+    let kv = |k: &str, v: String| {
+        Line::from(vec![
+            Span::styled(format!(" {:<10}", k), Style::new().fg(theme.dim)),
+            Span::raw(v),
+        ])
+    };
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(kv("model", user_facing_name(inst, snap)));
+    lines.push(kv("provider", inst.provider_id.clone()));
+    let (glyph, color) = Theme::status_glyph_and_color(inst.state, theme);
+    lines.push(Line::from(vec![
+        Span::styled(format!(" {:<10}", "state"), Style::new().fg(theme.dim)),
+        Span::styled(
+            format!("{glyph} {}", state_label(inst.state)),
+            Style::new().fg(color),
+        ),
+    ]));
+    lines.push(kv("vram", fmt_g(inst.vram_bytes)));
+    if let Some(ctx) = inst.ctx_configured {
+        lines.push(kv("ctx", fmt_ctx(ctx)));
+    }
+    if let Some(kv_bytes) = inst.kv_cache_bytes {
+        lines.push(kv("kv cache", fmt_g(kv_bytes)));
+    }
+    if let (Some(b), Some(t)) = (inst.slots_busy, inst.slots_total) {
+        lines.push(kv("slots", format!("{b}/{t}")));
+    }
+    if let Some(tps) = inst.gen_tps {
+        lines.push(kv("tok/s", format!("{tps:.1}")));
+    }
+    lines.push(kv("ttl", fmt_ttl(inst.keep_alive_expires_at, now)));
+    if let Some(pid) = inst.pid {
+        lines.push(kv("pid", pid.to_string()));
+    }
+    if let Some(url) = &inst.endpoint_url {
+        lines.push(kv("endpoint", truncate(url, inner.width as usize - 14)));
+    }
+    if let Some(a) = asset {
+        lines.push(Line::from(""));
+        lines.push(kv("canonical", truncate(&a.canonical_id, inner.width as usize - 14)));
+        lines.push(kv(
+            "size",
+            crate::ui::format::fmt_bytes(a.apparent_bytes),
+        ));
+        if let Some(q) = &a.quantization {
+            lines.push(kv("quant", q.clone()));
+        }
+        if let Some(f) = &a.family {
+            lines.push(kv("family", f.clone()));
+        }
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {:<10}", "integrity"), Style::new().fg(theme.dim)),
+            Span::styled(
+                integrity_label(a.integrity_status).to_string(),
+                Style::new().fg(match a.integrity_status {
+                    crate::model::IntegrityStatus::Ok => theme.ok,
+                    _ => theme.warn,
+                }),
+            ),
+        ]));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        " l load · u unload · c copy",
+        Style::new().fg(theme.dim),
+    )));
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+// ---------------------------------------------------------------------------
+// Zone 3 — tabbed bottom zone
+// ---------------------------------------------------------------------------
+
+fn draw_tabs_zone(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    snap: &Snapshot,
+    theme: &Theme,
+    filter: &str,
+    view: &super::ViewState,
+    tab: usize,
+) {
+    let focused = view.focus == Focus::Tabs;
+    if area.height == 0 {
+        return;
+    }
+    let mut spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+    for (i, name) in TAB_TITLES.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled("  ", Style::new().fg(theme.dim)));
+        }
+        let style = if focused && i == tab % TAB_TITLES.len() {
+            Style::new().fg(theme.ok).bold()
+        } else {
+            Style::new().fg(theme.label)
+        };
+        spans.push(Span::styled(format!("[{}] {name}", i + 1), style));
+    }
+    let block = Block::bordered()
+        .border_set(border::ROUNDED)
+        .title(Line::from(spans))
+        .border_style(Style::new().fg(if focused { theme.ok } else { theme.border }));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width < 8 {
+        return;
+    }
+
+    let tab = tab % TAB_TITLES.len();
+    match tab {
+        0 => draw_inventory_tab(frame, inner, snap, theme, filter, view),
+        1 => draw_storage_tab(frame, inner, snap, theme),
+        2 => draw_slots_tab(frame, inner, snap, theme),
+        3 => draw_gpus_tab(frame, inner, snap, theme),
+        _ => draw_logs_tab(frame, inner, snap, theme),
+    }
+}
+
+/// Tab [1]: disk-truth inventory, filtered by substring on canonical id /
+/// display name (`SPEC.md` §6.A facets land in phase 3).
+fn draw_inventory_tab(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    snap: &Snapshot,
+    theme: &Theme,
+    filter: &str,
+    view: &super::ViewState,
+) {
+    // Same filtering the key dispatcher uses (display_inventory).
+    let filtered: Vec<ModelAsset> = {
+        let f = filter.trim().to_lowercase();
+        snap.models
+            .iter()
+            .filter(|m| {
+                f.is_empty()
+                    || m.canonical_id.to_lowercase().contains(&f)
+                    || m.display_name.to_lowercase().contains(&f)
+            })
+            .cloned()
+            .collect()
+    };
+    let header = Row::new([
+        Cell::from("CANONICAL ID"),
+        Cell::from("FORMAT"),
+        Cell::from("QUANT"),
+        Cell::from("SIZE"),
+        Cell::from("UNIQUE"),
+        Cell::from("INTEGRITY"),
+    ])
+    .style(Style::new().fg(theme.dim).add_modifier(Modifier::BOLD));
+    let rows = filtered.iter().map(|m| {
+        Row::new([
+            Cell::from(truncate(&m.canonical_id, 44)),
+            Cell::from(crate::model::format_label(m.format).to_string()),
+            Cell::from(m.quantization.clone().unwrap_or_else(|| "-".into())),
+            Cell::from(crate::ui::format::fmt_bytes(m.apparent_bytes)),
+            Cell::from(crate::ui::format::fmt_bytes(m.unique_bytes)),
+            Cell::from(integrity_label(m.integrity_status)).style(Style::new().fg(
+                match m.integrity_status {
+                    crate::model::IntegrityStatus::Ok => theme.ok,
+                    _ => theme.warn,
+                },
+            )),
+        ])
+    });
+    let widths = [
+        Constraint::Min(20),
+        Constraint::Length(12),
+        Constraint::Length(8),
+        Constraint::Length(10),
+        Constraint::Length(10),
+        Constraint::Length(14),
+    ];
+    let focused_here = view.focus == Focus::Tabs && view.tab == 0;
+    let table = Table::new(rows, widths)
+        .header(header)
+        .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED))
+        .block(Block::default());
+    let mut state = TableState::default().with_selected(if focused_here {
+        Some(view.inv_selected)
+    } else {
+        None
+    });
+    frame.render_stateful_widget(table, area, &mut state);
+}
+
+/// Tab [2]: unique vs apparent footprint per model (dupe candidates).
+fn draw_storage_tab(frame: &mut ratatui::Frame, area: Rect, snap: &Snapshot, theme: &Theme) {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        "  CANONICAL ID                        APPARENT     UNIQUE     SAVED",
+        Style::new().fg(theme.dim),
+    )));
+    let total_apparent: u64 = snap.models.iter().map(|m| m.apparent_bytes).sum();
+    let total_unique: u64 = snap.models.iter().map(|m| m.unique_bytes).sum();
+    for m in snap.models.iter().take(area.height.saturating_sub(2) as usize) {
+        let saved = m.apparent_bytes.saturating_sub(m.unique_bytes);
+        lines.push(Line::from(format!(
+            "  {:<36} {:>10} {:>10} {:>10}",
+            truncate(&m.canonical_id, 35),
+            crate::ui::format::fmt_bytes(m.apparent_bytes),
+            crate::ui::format::fmt_bytes(m.unique_bytes),
+            if saved > 0 { crate::ui::format::fmt_bytes(saved) } else { "-".to_string() },
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        format!(
+            "  total: {} apparent · {} unique · {} reclaimable",
+            crate::ui::format::fmt_bytes(total_apparent),
+            crate::ui::format::fmt_bytes(total_unique),
+            crate::ui::format::fmt_bytes(total_apparent.saturating_sub(total_unique)),
+        ),
+        Style::new().fg(theme.label),
+    )));
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+/// Tab [3]: per-instance slots / queue / KV cache.
+fn draw_slots_tab(frame: &mut ratatui::Frame, area: Rect, snap: &Snapshot, theme: &Theme) {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if snap.loaded.is_empty() {
+        lines.push(Line::from(Span::styled("  no loaded instances", Style::new().fg(theme.dim))));
+    }
+    for inst in snap.loaded.iter().take(area.height.saturating_sub(1) as usize) {
+        let slots = match (inst.slots_busy, inst.slots_total) {
+            (Some(b), Some(t)) => format!("{b}/{t} busy"),
+            _ => "slots n/a".to_string(),
+        };
+        let queue = inst.queue_depth.map(|q| format!("queue {q}")).unwrap_or_default();
+        let kv = inst
+            .kv_cache_bytes
+            .map(|k| format!("kv {}", crate::ui::format::fmt_bytes(k)))
+            .unwrap_or_default();
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  {}  {}  {}  {}",
+                truncate(&inst.instance_id, 32),
+                slots,
+                queue,
+                kv
+            ),
+            Style::new().fg(theme.label),
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+/// Tab [4]: GPUs + top RSS PIDs (unattributed VRAM visibility, `SPEC.md` §6.C).
+fn draw_gpus_tab(frame: &mut ratatui::Frame, area: Rect, snap: &Snapshot, theme: &Theme) {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for g in &snap.host.gpus {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  GPU {}: {} — {}/{} · {}°C · {}W",
+                g.index,
+                g.name,
+                fmt_gb(g.vram_used_bytes),
+                fmt_gb(g.vram_total_bytes),
+                g.temperature_c.map(|t| t.to_string()).unwrap_or_else(|| "-".into()),
+                g.power_watts.map(|w| format!("{w}W")).unwrap_or_else(|| "-".into()),
+            ),
+            Style::new().fg(theme.label),
+        )));
+    }
+    if snap.host.gpus.is_empty() {
+        lines.push(Line::from(Span::styled("  no GPUs detected", Style::new().fg(theme.dim))));
+    }
+    for p in &snap.providers {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  {} {} pid:{} bind:{}",
+                p.kind.label(),
+                p.id,
+                p.pid.map(|x| x.to_string()).unwrap_or_else(|| "-".into()),
+                p.bind_addr.clone().unwrap_or_else(|| "-".into()),
+            ),
+            Style::new().fg(theme.provider_color(p.kind.label())),
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+/// Tab [5]: normalized warnings (full `kestrel logs` arrives in phase 3).
+fn draw_logs_tab(frame: &mut ratatui::Frame, area: Rect, snap: &Snapshot, theme: &Theme) {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if snap.warnings.is_empty() {
+        lines.push(Line::from(Span::styled("  no warnings", Style::new().fg(theme.dim))));
+    }
+    for w in snap.warnings.iter().take(area.height.saturating_sub(1) as usize) {
+        lines.push(Line::from(Span::styled(format!("  ⚠ {w}"), Style::new().fg(theme.warn))));
+    }
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+/// Footer: live key hints; doubles as the action-flash area for ~4 s after
+/// any `l`/`u`/`E`/`c` keypress.
+fn draw_hint(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    theme: &Theme,
+    view: &super::ViewState,
+    now: DateTime<Utc>,
+) {
+    if area.height == 0 {
+        return;
+    }
+    if let Some((msg, is_err, until)) = &view.flash {
+        if *until > now {
+            let color = if *is_err { theme.err } else { theme.ok };
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    format!(" ◆ {msg}"),
+                    Style::new().fg(color),
+                ))),
+                area,
+            );
+            return;
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            " j/k move  / filter  s sort  ⏎ details  l load  u unload  E free  p ping  c copy  r refresh  q quit",
+            Style::new().fg(theme.dim),
+        ))),
+        area,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers (unit-tested below)
+// ---------------------------------------------------------------------------
+
+/// TTL column: `None` → `∞`, expired → `0m`, `14m30s` → `14m`, `2h` → `120m`.
+fn fmt_ttl(expires: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
+    match expires {
+        None => "∞".to_string(),
+        Some(exp) => {
+            let mins = (exp - now).num_minutes().max(0);
+            format!("{mins}m")
+        }
+    }
+}
+
+/// `8192` → `8k`, `32768` → `32k`, `1_048_576` → `1M`, `512` → `512`.
+fn fmt_ctx(ctx: u64) -> String {
+    if ctx >= 1_048_576 && ctx % 1_048_576 == 0 {
+        format!("{}M", ctx / 1_048_576)
+    } else if ctx >= 1024 && ctx % 1024 == 0 {
+        format!("{}k", ctx / 1024)
+    } else {
+        ctx.to_string()
+    }
+}
+
+/// Compact VRAM figure: `10.1G`, `980M`, `512B`.
+fn fmt_g(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 {
+        format!("{:.1}G", bytes as f64 / 1e9)
+    } else if bytes >= 1_000_000 {
+        format!("{:.0}M", bytes as f64 / 1e6)
+    } else {
+        format!("{bytes}B")
+    }
+}
+
+/// Full `15.2 GB` figure for the header bars.
+fn fmt_gb(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / 1e9)
+}
+
+fn state_label(state: crate::model::InstanceState) -> &'static str {
+    match state {
+        crate::model::InstanceState::Loading => "LOADING",
+        crate::model::InstanceState::Ready => "READY",
+        crate::model::InstanceState::Busy => "BUSY",
+        crate::model::InstanceState::Idle => "IDLE",
+        crate::model::InstanceState::Evicting => "EVICTING",
+        crate::model::InstanceState::Error => "ERROR",
+    }
+}
+
+fn integrity_label(s: crate::model::IntegrityStatus) -> &'static str {
+    match s {
+        crate::model::IntegrityStatus::Ok => "ok",
+        crate::model::IntegrityStatus::Incomplete => "incomplete",
+        crate::model::IntegrityStatus::Corrupt => "corrupt",
+        crate::model::IntegrityStatus::MissingShard => "missing-shard",
+        crate::model::IntegrityStatus::BrokenSymlink => "broken-symlink",
+    }
+}
+
+fn truncate(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        format!("{}…", s.chars().take(n.saturating_sub(1)).collect::<String>())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ModelAsset, ModelFormat};
+    use chrono::Duration;
+
+    fn asset(id: &str, name: &str) -> ModelAsset {
+        ModelAsset {
+            canonical_id: id.into(),
+            display_name: name.into(),
+            provider_refs: vec![],
+            storage_paths: vec![],
+            family: None,
+            architecture: None,
+            param_count_b: None,
+            format: ModelFormat::Gguf,
+            quantization: None,
+            apparent_bytes: 0,
+            unique_bytes: 0,
+            content_hash: None,
+            dedupe_group_id: None,
+            context_max: None,
+            modalities: vec![],
+            capabilities: vec![],
+            companion_files: vec![],
+            license: None,
+            integrity_status: crate::model::IntegrityStatus::Ok,
+            last_modified: None,
+            last_used_at: None,
+        }
+    }
+
+    #[test]
+    fn ttl_none_is_infinity() {
+        let now = Utc::now();
+        assert_eq!(fmt_ttl(None, now), "∞");
+    }
+
+    #[test]
+    fn ttl_past_clamps_to_zero() {
+        let now = Utc::now();
+        assert_eq!(fmt_ttl(Some(now - Duration::minutes(3)), now), "0m");
+        assert_eq!(fmt_ttl(Some(now - Duration::hours(2)), now), "0m");
+    }
+
+    #[test]
+    fn ttl_floors_minutes() {
+        let now = Utc::now();
+        // 14m30s → "14m"
+        assert_eq!(fmt_ttl(Some(now + Duration::seconds(14 * 60 + 30)), now), "14m");
+        // 2h → "120m"
+        assert_eq!(fmt_ttl(Some(now + Duration::hours(2)), now), "120m");
+    }
+
+    #[test]
+    fn ctx_formatting() {
+        assert_eq!(fmt_ctx(512), "512");
+        assert_eq!(fmt_ctx(8192), "8k");
+        assert_eq!(fmt_ctx(32768), "32k");
+        assert_eq!(fmt_ctx(1_048_576), "1M");
+        assert_eq!(fmt_ctx(131_072), "128k");
+        assert_eq!(fmt_ctx(4097), "4097"); // non-power-of-ten stays raw
+    }
+
+    #[test]
+    fn compact_g_formatting() {
+        assert_eq!(fmt_g(10_100_000_000), "10.1G");
+        assert_eq!(fmt_g(980_000_000), "980M");
+        assert_eq!(fmt_g(512), "512B");
+    }
+}
