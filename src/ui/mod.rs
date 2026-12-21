@@ -50,6 +50,9 @@ pub struct ViewState {
     pub drawer_open: bool,
     /// Transient footer message: (text, is_error, shown-until).
     pub flash: Option<(String, bool, DateTime<Utc>)>,
+    /// Last unloaded target (ollama tag or llama.cpp path) — `l` prefers it so
+    /// "unload then re-load the same thing" is a single keypress.
+    pub last_unloaded: Option<String>,
 }
 
 impl ViewState {
@@ -64,6 +67,7 @@ impl ViewState {
             sort: render::SortKey::Vram,
             drawer_open: false,
             flash: None,
+            last_unloaded: None,
         }
     }
 
@@ -83,9 +87,9 @@ enum Action {
     None,
     Quit,
     Refresh,
-    /// Load an ollama tag (resolved from the active or inventory selection).
+    /// Load an ollama tag or a llama.cpp GGUF path (by selection).
     Load(String),
-    /// Unload an ollama tag.
+    /// Unload an ollama tag or terminate a llama.cpp server (by selection).
     Unload(String),
     /// Free-all VRAM.
     Free,
@@ -258,10 +262,11 @@ async fn event_loop(
                                 }
                             };
                             match rt.block_on(crate::ops::lifecycle::unload_model(&cfg, &tag, None)) {
-                                Ok(n) => view
-                                    .lock()
-                                    .unwrap()
-                                    .flash_ok(format!("unloaded {n} instance(s) of `{tag}`")),
+                                Ok(n) => {
+                                    let mut v = view.lock().unwrap();
+                                    v.last_unloaded = Some(tag.clone());
+                                    v.flash_ok(format!("unloaded {n} instance(s) of `{tag}`"));
+                                }
                                 Err(e) => view.lock().unwrap().flash_err(format!("unload: {e}")),
                             }
                             refresh.notify_one();
@@ -440,33 +445,57 @@ fn handle_key(view: &Shared<ViewState>, data: &Shared<Option<Snapshot>>, code: K
         // `l`/`u` operate on the Active selection OR the Inventory selection —
         // unloaded models are only reachable through Inventory (tab 1).
         K::Char('l') => {
+            // Active selection first; if that row is gone (just unloaded) or
+            // the list is empty, fall back to the Inventory selection so `l`
+            // directly re-loads what was just unloaded.
             let target = if inventory_focus {
-                inventory
-                    .get(view.inv_selected)
-                    .and_then(ollama_tag_of_asset)
+                inventory.get(view.inv_selected).and_then(|a| {
+                    ollama_tag_of_asset(a).or_else(|| llama_path_of_asset(a))
+                })
             } else {
-                list.get(view.selected).and_then(ollama_tag)
+                list.get(view.selected)
+                    .and_then(|inst| {
+                        ollama_tag(inst).or_else(|| {
+                            inst.instance_id.strip_prefix("path:").map(str::to_string)
+                        })
+                    })
+                    .or_else(|| view.last_unloaded.clone())
+                    .or_else(|| {
+                        inventory.get(view.inv_selected).and_then(|a| {
+                            ollama_tag_of_asset(a).or_else(|| llama_path_of_asset(a))
+                        })
+                    })
             };
             match target {
                 Some(tag) => Action::Load(tag),
                 None => {
-                    view.flash_err("load: selection is not an ollama model (unsupported provider)");
+                    view.flash_err("load: selection has no ollama tag or llama.cpp path");
                     Action::None
                 }
             }
         }
         K::Char('u') => {
             let target = if inventory_focus {
-                inventory
-                    .get(view.inv_selected)
-                    .and_then(ollama_tag_of_asset)
+                inventory.get(view.inv_selected).and_then(|a| {
+                    ollama_tag_of_asset(a).or_else(|| llama_path_of_asset(a))
+                })
             } else {
-                list.get(view.selected).and_then(ollama_tag)
+                list.get(view.selected)
+                    .and_then(|inst| {
+                        ollama_tag(inst).or_else(|| {
+                            inst.instance_id.strip_prefix("path:").map(str::to_string)
+                        })
+                    })
+                    .or_else(|| {
+                        inventory.get(view.inv_selected).and_then(|a| {
+                            ollama_tag_of_asset(a).or_else(|| llama_path_of_asset(a))
+                        })
+                    })
             };
             match target {
                 Some(tag) => Action::Unload(tag),
                 None => {
-                    view.flash_err("unload: selection is not an ollama model (unsupported provider)");
+                    view.flash_err("unload: selection has no ollama tag or llama.cpp path");
                     Action::None
                 }
             }
@@ -537,6 +566,22 @@ fn ollama_tag_of_asset(asset: &crate::model::ModelAsset) -> Option<String> {
         .iter()
         .find(|r| r.kind == crate::model::ProviderKind::Ollama)
         .map(|r| r.local_ref.clone())
+}
+
+/// llama.cpp GGUF path from an asset's provider refs or its own paths.
+fn llama_path_of_asset(asset: &crate::model::ModelAsset) -> Option<String> {
+    if let Some(r) = asset
+        .provider_refs
+        .iter()
+        .find(|r| r.kind == crate::model::ProviderKind::LlamaCpp)
+    {
+        return Some(r.local_ref.clone());
+    }
+    asset
+        .storage_paths
+        .iter()
+        .find(|p| p.extension().is_some_and(|e| e == "gguf"))
+        .map(|p| p.to_string_lossy().into_owned())
 }
 
 /// Provider-side scan only (used by the slow refresher cadence).

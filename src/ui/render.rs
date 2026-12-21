@@ -145,7 +145,10 @@ pub fn draw(
     draw_gauge_row(frame, gauges_z, snap, theme, view, now);
     draw_status_strip(frame, strip_z, snap, theme, view, now);
     draw_middle(frame, middle_z, snap, theme, view, now);
-    draw_tabs_zone(frame, tabs_z, snap, theme, view.filter.trim(), view, view.tab);
+    // Bottom zone (tabs) shares vertical space with the drawer when it is
+    // open and the tab can show details — the drawer renders beside content.
+    let _ = middle_z;
+    draw_tabs_zone(frame, tabs_z, snap, theme, view.filter.trim(), view, view.tab, now);
     if hint_h > 0 {
         draw_hint(frame, hint_z, theme, view, now);
     }
@@ -256,6 +259,58 @@ fn draw_gauge_row(
 // Zone 2 — active models (+ detail drawer)
 // ---------------------------------------------------------------------------
 
+/// Detail drawer body for a disk ASSET (Inventory / Storage tabs).
+fn draw_asset_drawer(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    asset: &ModelAsset,
+    theme: &Theme,
+    view: &super::ViewState,
+) {
+    let kv = |k: &str, v: String| {
+        Line::from(vec![
+            Span::styled(format!(" {:<10}", k), Style::new().fg(theme.dim)),
+            Span::raw(v),
+        ])
+    };
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(kv("model", truncate(&asset.display_name, area.width as usize - 14)));
+    lines.push(kv("canonical", truncate(&asset.canonical_id, area.width as usize - 14)));
+    lines.push(kv(
+        "format",
+        crate::model::format_label(asset.format).to_string(),
+    ));
+    if let Some(q) = &asset.quantization {
+        lines.push(kv("quant", q.clone()));
+    }
+    if let Some(f) = &asset.family {
+        lines.push(kv("family", f.clone()));
+    }
+    if let Some(ctx) = asset.context_max {
+        lines.push(kv("ctx max", fmt_ctx(ctx)));
+    }
+    lines.push(kv("size", crate::ui::format::fmt_bytes(asset.apparent_bytes)));
+    let saved = asset.apparent_bytes.saturating_sub(asset.unique_bytes);
+    if saved > 0 {
+        lines.push(kv("dupes save", crate::ui::format::fmt_bytes(saved)));
+    }
+    for r in asset.provider_refs.iter().take(3) {
+        lines.push(kv(
+            "ref",
+            truncate(&format!("{}:{}", r.provider_id, r.local_ref), area.width as usize - 14),
+        ));
+    }
+    lines.push(Line::from(""));
+    // Contextual hint: which action key applies from here.
+    let hint = if view.tab == 1 {
+        " this row = Storage & Dupes detail"
+    } else {
+        " l load · u unload · Enter close"
+    };
+    lines.push(Line::from(Span::styled(hint, Style::new().fg(theme.dim))));
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
 /// Slim strip under the gauges: provider VRAM breakdown + throughput (left),
 /// flash/warnings (right).
 fn draw_status_strip(
@@ -353,17 +408,21 @@ fn draw_middle(
     if area.height == 0 || area.width < 20 {
         return;
     }
-    if view.drawer_open && area.width >= 80 {
+    // Drawer beside the models pane when Models-focused; beside the tab list
+    // when Tabs-focused (handled inside draw_tabs_zone).
+    let beside_models = view.drawer_open && area.width >= 80 && view.focus == Focus::Models;
+    let models_area = if beside_models {
         let [models_z, drawer_z] = Layout::horizontal([
             Constraint::Min(40),
             Constraint::Length(36),
         ])
         .areas::<2>(area);
-        draw_active_models(frame, models_z, snap, theme, view, now);
         draw_drawer(frame, drawer_z, snap, theme, view, now);
+        models_z
     } else {
-        draw_active_models(frame, area, snap, theme, view, now);
-    }
+        area
+    };
+    draw_active_models(frame, models_area, snap, theme, view, now);
 }
 
 fn draw_active_models(
@@ -411,7 +470,7 @@ fn draw_active_models(
         Cell::from("VRAM"),
         Cell::from("GPU%"),
         Cell::from("CTX"),
-        Cell::from("SLOTS"),
+        Cell::from("REQ b/t"),
         Cell::from("TOK/S"),
         Cell::from("TTL"),
     ])
@@ -508,16 +567,36 @@ fn draw_drawer(
     now: DateTime<Utc>,
 ) {
     let list = display_list(snap, view);
+    let inventory_focus = view.focus == Focus::Tabs && view.tab <= 1;
     let block = Block::bordered()
         .border_set(border::ROUNDED)
         .title(Span::styled(
-            " Details ",
+            if inventory_focus { " Asset Details " } else { " Details " },
             Style::new().fg(theme.label).bold(),
         ))
         .border_style(Style::new().fg(theme.border));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.height == 0 || inner.width < 12 {
+        return;
+    }
+
+    // Tabs [1]/[2]: details for the INVENTORY-selected asset (its disk truth
+    // doubles as the Storage & Dupes detail — same list, same selection).
+    let inventory_focus = view.focus == Focus::Tabs && view.tab <= 1;
+    if inventory_focus {
+        let assets = display_inventory(snap, view);
+        let Some(asset) = assets.get(view.inv_selected) else {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    " nothing selected",
+                    Style::new().fg(theme.dim),
+                ))),
+                inner,
+            );
+            return;
+        };
+        draw_asset_drawer(frame, inner, asset, theme, view);
         return;
     }
 
@@ -617,6 +696,7 @@ fn draw_tabs_zone(
     filter: &str,
     view: &super::ViewState,
     tab: usize,
+    now: DateTime<Utc>,
 ) {
     let focused = view.focus == Focus::Tabs;
     if area.height == 0 {
@@ -645,6 +725,19 @@ fn draw_tabs_zone(
     }
 
     let tab = tab % TAB_TITLES.len();
+    // With the drawer open on tabs [1]/[2], the asset details render beside
+    // the list — same pattern as the Active models pane.
+    if view.drawer_open && area.width >= 100 && tab <= 1 {
+        let [list_z, drawer_z] = Layout::horizontal([Constraint::Min(40), Constraint::Length(36)])
+            .areas::<2>(inner);
+        match tab {
+            0 => draw_inventory_tab(frame, list_z, snap, theme, filter, view),
+            1 => draw_storage_tab(frame, list_z, snap, theme),
+            _ => {}
+        }
+        draw_drawer(frame, drawer_z, snap, theme, view, now);
+        return;
+    }
     match tab {
         0 => draw_inventory_tab(frame, inner, snap, theme, filter, view),
         1 => draw_storage_tab(frame, inner, snap, theme),
@@ -756,10 +849,15 @@ fn draw_storage_tab(frame: &mut ratatui::Frame, area: Rect, snap: &Snapshot, the
 /// Tab [3]: per-instance slots / queue / KV cache.
 fn draw_slots_tab(frame: &mut ratatui::Frame, area: Rect, snap: &Snapshot, theme: &Theme) {
     let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        "  slots = parallel request slots (llama-server -np / --parallel): busy/total",
+        Style::new().fg(theme.dim),
+    )));
     if snap.loaded.is_empty() {
         lines.push(Line::from(Span::styled("  no loaded instances", Style::new().fg(theme.dim))));
     }
-    for inst in snap.loaded.iter().take(area.height.saturating_sub(1) as usize) {
+    for inst in snap.loaded.iter().take(area.height.saturating_sub(2) as usize) {
+        let name = user_facing_name(inst, snap);
         let slots = match (inst.slots_busy, inst.slots_total) {
             (Some(b), Some(t)) => format!("{b}/{t} busy"),
             _ => "slots n/a".to_string(),
@@ -772,7 +870,7 @@ fn draw_slots_tab(frame: &mut ratatui::Frame, area: Rect, snap: &Snapshot, theme
         lines.push(Line::from(Span::styled(
             format!(
                 "  {}  {}  {}  {}",
-                truncate(&inst.instance_id, 32),
+                truncate(&name, 32),
                 slots,
                 queue,
                 kv
@@ -857,7 +955,7 @@ fn draw_hint(
     }
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            " j/k move  / filter  s sort  ⏎ details  l load  u unload  E free  p ping  c copy  r refresh  q quit",
+            " j/k move  m models  / filter  s sort  ⏎ details  [1]+l/u load·unload  E free  p ping  c copy  r refresh  q quit",
             Style::new().fg(theme.dim),
         ))),
         area,

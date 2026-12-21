@@ -47,7 +47,12 @@ impl LlamaCppAdapter {
     }
 
     /// Probe one port: /health → /props → /v1/models → /slots.
-    async fn probe_port(&self, client: &reqwest::Client, port: u16) -> Option<LoadedInstance> {
+    async fn probe_port(
+        &self,
+        client: &reqwest::Client,
+        port: u16,
+        pid: Option<u32>,
+    ) -> Option<LoadedInstance> {
         let base = format!("http://127.0.0.1:{port}");
         let health = client.get(format!("{base}/health")).send().await.ok()?;
         if !health.status().is_success() {
@@ -57,7 +62,7 @@ impl LlamaCppAdapter {
             } else {
                 return None; // 404/401/etc: not a llama-server on this port
             };
-            return Some(self.instance(base, port, state, None, None, None));
+            return Some(self.instance(base, port, state, None, None, None, pid));
         }
 
         // /props (model path + context) and /slots run concurrently — both
@@ -106,9 +111,10 @@ impl LlamaCppAdapter {
                 (total, busy)
             });
 
-        Some(self.instance(base, port, InstanceState::Ready, model_path, ctx, slots))
+        Some(self.instance(base, port, InstanceState::Ready, model_path, ctx, slots, pid))
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn instance(
         &self,
@@ -118,21 +124,32 @@ impl LlamaCppAdapter {
         model_path: Option<String>,
         ctx: Option<u64>,
         slots: Option<(u32, u32)>,
+        pid: Option<u32>,
     ) -> LoadedInstance {
         let instance_id = match &model_path {
             Some(p) => format!("path:{p}"),
             None => format!("llama_cpp:{port}"),
         };
+        // VRAM attribution from NVML per-process accounting (observed gap:
+        // llama.cpp rows showed 0B while the server actually held ~4 GB).
+        let mut vram_bytes = 0u64;
+        let mut gpu_indices: Vec<u32> = Vec::new();
+        if let Some(pid) = pid {
+            for (gpu, bytes) in crate::hw::pid_vram_totals_for(pid) {
+                vram_bytes += bytes;
+                gpu_indices.push(gpu);
+            }
+        }
         LoadedInstance {
             instance_id,
             provider_id: format!("llama_cpp:{port}"),
             model_asset_id: None, // reconcile.rs links via path/hash
-            pid: None,
+            pid,
             state,
-            vram_bytes: 0,
+            vram_bytes,
             ram_bytes: 0,
             gpu_split_pct: None,
-            gpu_indices: vec![],
+            gpu_indices: gpu_indices.clone(),
             ctx_configured: ctx,
             kv_cache_bytes: None,
             slots_total: slots.map(|(t, _)| t),
@@ -183,14 +200,23 @@ impl ProviderAdapter for LlamaCppAdapter {
             eprintln!("[timing] llama_cpp discover: {:?} ports={:?}", t0.elapsed(), ordered);
         }
 
+        // pid-per-port from /proc: enables VRAM attribution + stop support.
+        let pid_by_port: std::collections::HashMap<u16, u32> = discover::scan_processes()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| p.exe_hint.contains("llama"))
+            .filter_map(|p| p.port.map(|port| (port, p.pid)))
+            .collect();
+
         let client = Self::client()?;
         let mut set = tokio::task::JoinSet::new();
         for port in ordered.iter().copied() {
             let adapter = self.clone();
             let client = client.clone();
+            let pid = pid_by_port.get(&port).copied();
             set.spawn(async move {
                 let t = std::time::Instant::now();
-                let r = adapter.probe_port(&client, port).await;
+                let r = adapter.probe_port(&client, port, pid).await;
                 if std::env::var_os("KESTREL_TIMING").is_some() {
                     eprintln!("[timing] llama_cpp probe :{port} {:?}", t.elapsed());
                 }
@@ -356,6 +382,7 @@ mod tests {
             Some("/models/q.gguf".into()),
             Some(16384),
             Some((4, 2)),
+            Some(4242),
         );
         assert_eq!(inst.instance_id, "path:/models/q.gguf");
         assert_eq!(inst.slots_total, Some(4));
@@ -373,6 +400,7 @@ mod tests {
             None,
             None,
             None,
+            Some(4243),
         );
         assert_eq!(inst.instance_id, "llama_cpp:8080");
     }

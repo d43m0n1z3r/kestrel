@@ -4,6 +4,37 @@ All notable changes to this project will be documented in this file.
 
 ## [0.1.0] — 2026-12-21
 
+### UX round 4 — llama.cpp control, VRAM truth, discoverability
+
+- **`u` now works on llama.cpp rows**: unloading SIGTERMs the `llama-server`
+  process (llama.cpp keeps weights resident until the process exits — there is
+  no keep_alive knob; verified 4.1 GB → 0.0 GB live).
+- **`l` works for llama.cpp too**: spawns a detached
+  `llama-server -m <path> --port <free-config-port>` (`kestrel load <path>
+  --provider llama_cpp` from the CLI; binary located via PATH or
+  `~/.local/share/llama-cpp/<build>`), reports the warming pid, and re-uses an
+  existing instance instead of double-spawning.
+- **`l` remembers the last unload**: after `u`, pressing `l` re-loads exactly
+  what was just unloaded (previously the fallback picked inventory row 0 —
+  observed loading the wrong model).
+- **VRAM truth for llama.cpp**: instances now carry their real PID (from /proc
+  discovery) and NVML per-process VRAM (observed 0B → 4.1G) — the
+  "Ternary-Bonsai is eating my VRAM" question finally has a visible,
+  explainable answer, and the provider strip shows `llama.cpp 4.1G`.
+- **Ollama's internal llama-server children no longer double-report** as
+  llama.cpp instances (parent-cmdline detection removed the confusing
+  `sha256-…` blob-path rows).
+- **Discoverability**: footer now shows `m models` and
+  `[1]+l/u load·unload`; Active column `SLOTS` → `REQ b/t`; Slots tab gained a
+  legend line ("slots = parallel request slots, llama-server -np") and uses
+  human model names.
+- **Enter/drawer per zone**: with tab [1]/[2] focused, `⏎` opens an
+  **Asset Details** drawer (canonical id, format, quant, family, ctx, size,
+  dupe savings, provider refs) rendered beside the tab list — the Storage &
+  Dupes tab shares the same selection.
+- **Removed both unused mmproj/CLIP Q8_0 projectors** (~950 MB) per user — the
+  running server has no `--mmproj`, confirmed before deletion.
+
 ### UX round 3 — refresh, loading from inventory, gauge boxes, repo cleanup
 
 - **`r` refresh was a no-op**: the refresher only honored notifications when

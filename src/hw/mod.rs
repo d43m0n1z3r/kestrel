@@ -77,6 +77,41 @@ impl HardwareCollector for NullCollector {
     }
 }
 
+/// Per-GPU VRAM held by one PID: `Vec<(gpu_index, bytes)>`.
+/// Empty vec when no NVIDIA driver — callers degrade gracefully.
+pub fn pid_vram_totals_for(pid: u32) -> Vec<(u32, u64)> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::nvml_pid_vram()
+            .remove(&pid)
+            .map(|per_gpu| per_gpu.into_iter().collect())
+            .unwrap_or_default()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        Vec::new()
+    }
+}
+
+/// Cross-platform per-PID total VRAM (bytes summed across all GPUs).
+/// Empty map when no NVIDIA driver — callers degrade gracefully.
+pub fn pid_vram_totals() -> std::collections::BTreeMap<u32, u64> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::nvml_pid_vram()
+            .into_iter()
+            .map(|(pid, per_gpu)| {
+                (pid, per_gpu.values().sum())
+            })
+            .collect()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::collections::BTreeMap::new()
+    }
+}
+
 /// Shared helper: collect system RAM via sysinfo (all platforms).
 pub fn ram_snapshot() -> (u64, u64) {
     use sysinfo::System;

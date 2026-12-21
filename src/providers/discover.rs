@@ -89,6 +89,14 @@ pub fn scan_processes() -> KestrelResult<Vec<RunningServer>> {
             }
         });
 
+        // Ollama spawns its own llama-server children for loaded models —
+        // those are already reported by the ollama adapter via /api/ps.
+        // Reporting them again as llama.cpp instances produced confusing
+        // duplicate rows (`sha256-…` blob paths). Detect via parent cmdline.
+        if is_ollama_child(pid) {
+            continue;
+        }
+
         out.push(RunningServer {
             pid,
             exe_hint,
@@ -106,6 +114,24 @@ pub fn scan_processes() -> KestrelResult<Vec<RunningServer>> {
     }
     out.sort_by_key(|s| s.pid);
     Ok(out)
+}
+
+/// True when `pid`'s parent is the ollama server (its internal llama-server
+/// workers must not double-report as llama.cpp instances).
+fn is_ollama_child(pid: u32) -> bool {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    // /proc/pid/stat field 4 = ppid (fields 1-2 are "pid (comm)" and comm may
+    // contain spaces/parens — split from the LAST ')').
+    let Some(rest) = stat.rsplit_once(')').map(|(_, r)| r) else {
+        return false;
+    };
+    let ppid = rest
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u32>().ok());
+    let Some(ppid) = ppid else { return false };
+    let parent_cmd = std::fs::read_to_string(format!("/proc/{ppid}/cmdline")).unwrap_or_default();
+    parent_cmd.contains("ollama")
 }
 
 #[derive(Debug)]

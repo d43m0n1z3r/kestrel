@@ -190,7 +190,7 @@ fn read_pid_rss() -> BTreeMap<u32, u64> {
 
 /// Per-PID, per-GPU VRAM from NVML compute process tables.
 /// Empty when no NVIDIA driver is present (`Nvml::init` fails) — never panics.
-fn nvml_pid_vram() -> BTreeMap<u32, BTreeMap<u32, u64>> {
+pub fn nvml_pid_vram() -> BTreeMap<u32, BTreeMap<u32, u64>> {
     use nvml_wrapper::enums::device::UsedGpuMemory;
     let mut out: BTreeMap<u32, BTreeMap<u32, u64>> = BTreeMap::new();
     let Ok(nvml) = nvml_wrapper::Nvml::init() else {

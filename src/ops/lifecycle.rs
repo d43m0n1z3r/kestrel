@@ -276,6 +276,8 @@ pub fn parse_ttl(s: &str) -> KestrelResult<u64> {
 /// Which route a `load`/`unload` request takes.
 enum Route {
     Ollama,
+    /// llama.cpp: `model` carries the GGUF path (load spawns `llama-server`).
+    LlamaCpp,
     Unsupported(String),
 }
 
@@ -286,13 +288,21 @@ async fn resolve_route(cfg: &Config, provider: Option<&str>, model: &str) -> Kes
     if let Some(p) = provider {
         return Ok(match p {
             "ollama" => Route::Ollama,
+            "llama_cpp" | "llama.cpp" => Route::LlamaCpp,
             other => Route::Unsupported(format!(
-                "{other} load/unload is not wired yet (only the ollama native adapter is)"
+                "{other} load/unload is not wired yet (ollama + llama.cpp are)"
             )),
         });
     }
     if model.contains(':') {
-        return Ok(Route::Ollama); // ollama tag convention: `qwen3:4b`
+        // Ollama tag convention — EXCEPT filesystem paths with a drive/colon
+        // shape (`/path:x` never happens; windows drive letters aside).
+        if !model.starts_with('/') {
+            return Ok(Route::Ollama);
+        }
+    }
+    if model.ends_with(".gguf") && model.starts_with('/') {
+        return Ok(Route::LlamaCpp);
     }
     for adapter in registry(cfg) {
         let scan = match adapter.scan().await {
@@ -308,6 +318,7 @@ async fn resolve_route(cfg: &Config, provider: Option<&str>, model: &str) -> Kes
         if has_model {
             return Ok(match p.kind {
                 crate::model::ProviderKind::Ollama => Route::Ollama,
+                crate::model::ProviderKind::LlamaCpp => Route::LlamaCpp,
                 kind => Route::Unsupported(format!(
                     "{} load/unload for `{model}` is not wired yet (kind: {})",
                     p.id,
@@ -355,6 +366,7 @@ pub async fn load_model(
 ) -> KestrelResult<String> {
     match resolve_route(cfg, provider, model).await? {
         Route::Unsupported(name) => Err(KestrelError::UnsupportedByProvider(name)),
+        Route::LlamaCpp => llama_cpp_load(cfg, model, ctx).await,
         Route::Ollama => {
             let keep_alive = match ttl {
                 Some(t) => Some(parse_ttl(t)?),
@@ -392,6 +404,125 @@ pub async fn load_model(
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// llama.cpp native control plane (llama-server process management)
+// ---------------------------------------------------------------------------
+
+/// Locate a usable `llama-server` binary: PATH first, then the common
+/// ~/.local/share/llama-cpp/<build>/ install layout.
+fn find_llama_server() -> Option<std::path::PathBuf> {
+    if let Ok(path) = which_llama_server() {
+        return Some(path);
+    }
+    let home = std::env::var("HOME").ok()?;
+    let dir = std::path::Path::new(&home).join(".local/share/llama-cpp");
+    let mut best: Option<(std::path::PathBuf, std::time::SystemTime)> = None;
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            let bin = e.path().join("llama-server");
+            if bin.is_file() {
+                let mtime = std::fs::metadata(&bin).and_then(|m| m.modified()).ok();
+                if best
+                    .as_ref()
+                    .map(|(_, t)| mtime.map(|m| m > *t).unwrap_or(false))
+                    .unwrap_or(true)
+                {
+                    best = Some((bin, mtime.unwrap_or(std::time::UNIX_EPOCH)));
+                }
+            }
+        }
+    }
+    best.map(|(p, _)| p)
+}
+
+fn which_llama_server() -> Result<std::path::PathBuf, ()> {
+    let path = std::env::var("PATH").unwrap_or_default();
+    for dir in path.split(':') {
+        let candidate = std::path::Path::new(dir).join("llama-server");
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(())
+}
+
+/// Pick a listening port NOT already bound (config ports first, then 9931+).
+async fn pick_llama_port(cfg: &Config) -> u16 {
+    let configured = cfg
+        .providers
+        .get("llama_cpp")
+        .map(|p| p.ports.clone())
+        .unwrap_or_default();
+    let busy: std::collections::HashSet<u16> =
+        crate::providers::discover::scan_listening_ports()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(_, port)| port)
+            .collect();
+    for port in configured.iter().chain(std::iter::once(&9931)) {
+        if !busy.contains(port) {
+            return *port;
+        }
+    }
+    9931
+}
+
+/// `load` for llama.cpp: spawn a detached `llama-server -m <path>` on a free
+/// configured port. If an instance for this path is already Ready, report that
+/// instead of double-spawning.
+async fn llama_cpp_load(cfg: &Config, model_path: &str, ctx: Option<u64>) -> KestrelResult<String> {
+    let path = std::path::Path::new(model_path);
+    if !path.is_file() {
+        return Err(KestrelError::InvalidArgument(format!(
+            "llama.cpp load: `{model_path}` is not a file"
+        )));
+    }
+    // Already loaded?
+    for adapter in registry(cfg) {
+        let scan = match adapter.scan().await {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        for inst in scan.loaded {
+            if inst.instance_id == format!("path:{model_path}") {
+                return Ok(format!(
+                    "`{}` is already loaded (pid {:?})",
+                    model_path,
+                    inst.pid.unwrap_or(0)
+                ));
+            }
+        }
+    }
+    let Some(exe) = find_llama_server() else {
+        return Err(KestrelError::UnsupportedByProvider(
+            "llama.cpp load: `llama-server` binary not found in PATH or ~/.local/share/llama-cpp"
+                .into(),
+        ));
+    };
+    let port = pick_llama_port(cfg).await;
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg("-m").arg(model_path).arg("--port").arg(port.to_string());
+    if let Some(ctx) = ctx {
+        cmd.arg("-c").arg(ctx.to_string());
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0); // detached: survives the CLI exit, like ollama models
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|e| KestrelError::Runtime(format!("spawn llama-server: {e}")))?;
+    Ok(format!(
+        "started llama-server pid {} · :{port} · warming up (health 503 while loading)",
+        child.id()
+    ))
+}
+
 /// `unload <model> [--provider P]`: evict matching ollama models via
 /// `POST /api/generate` with `keep_alive: 0`. Returns the eviction count.
 pub async fn unload_model(
@@ -406,6 +537,44 @@ pub async fn unload_model(
             )));
         }
     }
+    // llama.cpp route: the loaded instance carries a PID — SIGTERM it.
+    // (llama.cpp keeps weights resident until the process exits; there is no
+    // keep_alive knob, so "unload" means stopping the server process.)
+    if provider_filter.map_or(true, |p| p == "llama_cpp" || p == "llama.cpp") {
+        let mut terminated = 0usize;
+        for adapter in registry(cfg) {
+            let scan = match adapter.scan().await {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            for inst in scan.loaded {
+                if !inst.provider_id.starts_with("llama_cpp") {
+                    continue;
+                }
+                if !instance_matches(&inst, model) {
+                    continue;
+                }
+                if let Some(pid) = inst.pid {
+                    let ok = std::process::Command::new("kill")
+                        .args(["-TERM", &pid.to_string()])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    if ok {
+                        terminated += 1;
+                    }
+                }
+            }
+        }
+        if terminated > 0 || provider_filter.is_some() {
+            return Ok(terminated);
+        }
+        // Nothing matched via the registry: fall through to the ollama route,
+        // which will simply report 0 evictions for an unknown model.
+    }
+
     let base = ollama_base(cfg);
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
