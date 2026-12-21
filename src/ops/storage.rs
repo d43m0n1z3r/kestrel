@@ -507,13 +507,21 @@ pub fn is_managed_blob_path(path: &Path) -> bool {
     roots.iter().any(|r| path.starts_with(r))
 }
 
-/// Same-filesystem check for hardlinking (POSIX `st_dev` comparison).
+/// Same-filesystem check for hardlinking. POSIX: `st_dev` comparison.
+/// Windows fallback: `false` (hardlink dedupe is hash-based there, and the
+/// `st_dev` field doesn't exist) — content-hash dedupe still applies.
+#[cfg(unix)]
 pub fn same_device(a: &Path, b: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     match (std::fs::metadata(a), std::fs::metadata(b)) {
         (Ok(ma), Ok(mb)) => ma.dev() == mb.dev(),
         _ => false,
     }
+}
+
+#[cfg(not(unix))]
+pub fn same_device(_a: &Path, _b: &Path) -> bool {
+    false
 }
 
 // Tests
@@ -632,6 +640,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // hardlink creation via `ln` semantics is POSIX-only
     fn hardlink_group_reclaims_and_shares_inode() {
         use std::os::unix::fs::MetadataExt;
         let tmp = tempfile::tempdir().unwrap();
