@@ -11,6 +11,10 @@ All notable changes to this project will be documented in this file.
   for depth, over a `═══◆═══  L O C A L   A I   F L E E T   C O N T R O L
   ═══◆═══` tagline. Shown on terminals ≥30 rows (tagline from 33), hidden
   below that so small windows keep their rows.
+- **Fix: the banner read "KESTRE!"** — the hand-copied "L" was actually the
+  font's `!` glyph (bar-gap-dot instead of stem-base). The banner is now
+  rendered from the canonical `ANSI Shadow.flf` (xero/figlet-fonts) and the
+  exact output embedded.
 
 ### UX round 11 — banner, always-on details pane, GPUs tab redesign
 

@@ -172,16 +172,16 @@ pub fn draw(
     draw_confirm_modal(frame, area, theme, view);
 }
 
-/// ASCII wordmark — ANSI Shadow style, the heavy block letterform. The
-/// vertical fade (bold → dim) gives it depth; hidden on short/narrow
-/// terminals where the rows matter more than the art.
+/// ASCII wordmark — ANSI Shadow (rendered from the canonical .flf, not
+/// hand-copied: the previous banner's "L" was actually the font's `!` glyph,
+/// which read as "KESTRE!"). The vertical fade (bold → dim) gives it depth.
 const BANNER: [&str; 6] = [
     "██╗  ██╗███████╗███████╗████████╗██████╗ ███████╗██╗     ",
     "██║ ██╔╝██╔════╝██╔════╝╚══██╔══╝██╔══██╗██╔════╝██║     ",
     "█████╔╝ █████╗  ███████╗   ██║   ██████╔╝█████╗  ██║     ",
-    "██╔═██╗ ██╔══╝  ╚════██║   ██║   ██╔══██╗██╔══╝  ╚═╝     ",
-    "██║  ██╗███████╗███████║   ██║   ██║  ██║███████╗██╗     ",
-    "╚═╝  ╚═╝╚══════╝╚══════╝   ╚═╝   ╚═╝  ╚═╝╚══════╝╚═╝     ",
+    "██╔═██╗ ██╔══╝  ╚════██║   ██║   ██╔══██╗██╔══╝  ██║     ",
+    "██║  ██╗███████╗███████║   ██║   ██║  ██║███████╗███████╗",
+    "╚═╝  ╚═╝╚══════╝╚══════╝   ╚═╝   ╚═╝  ╚═╝╚══════╝╚══════╝",
 ];
 
 const BANNER_TAGLINE: &str = "═══◆═══  L O C A L   A I   F L E E T   C O N T R O L  ═══◆═══";
