@@ -1558,6 +1558,25 @@ fn handle_mouse(
     y: u16,
     kind: MouseEventKind,
 ) -> Action {
+    if let MouseEventKind::Down(MouseButton::Left) = kind {
+        // Hub title controls ([b]/[f]/e/[o]/[h]) map to their key
+        // equivalents — checked before any lock is taken.
+        let geo = render::geometry();
+        if y == geo.hub_title_y {
+            for (x0, x1, c) in &geo.hub_title {
+                if x >= *x0 && x <= *x1 {
+                    return handle_key(
+                        view,
+                        data,
+                        ratatui::crossterm::event::KeyEvent::new(
+                            ratatui::crossterm::event::KeyCode::Char(*c),
+                            ratatui::crossterm::event::KeyModifiers::empty(),
+                        ),
+                    );
+                }
+            }
+        }
+    }
     let mut view = view_arc_lock(view);
     if view.confirm.is_some() || view.password.is_some() {
         return Action::None; // modals are keyboard-only

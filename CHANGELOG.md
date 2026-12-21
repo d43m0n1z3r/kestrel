@@ -2,7 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
-## [0.1.0] — 2026-12-23
+### UX round 20 — hub polish: For-You depth, clickable title, HF file cards
+
+- **For-You pool is 40 models** (was 15) and scrolls with j/k/wheel/click.
+- **HF files get full per-file cards** in the details pane: params (est from
+  size), size, (est) tok/s GPU+CPU, (est) %VRAM, sub-agents — ctx shows the
+  honest values (unknown on HF; the GPU-fit suggestion still computed).
+- **The Hub title controls are clickable**: [b]rowse, [f]or you, e
+  re-evaluate, [o] ollama, [h] hf — each maps to its key equivalent, so the
+  whole Hub is drivable by mouse. Title segments highlight the active
+  mode/source.
+- Fixed a stale-geometry edge: clicking during the "evaluating…" phase hit
+  the previous pane's leftover rect instead of doing nothing.
 
 ### UX round 19 — hub fixes: For-You clicks, HF in suggestions, HF arrows
 

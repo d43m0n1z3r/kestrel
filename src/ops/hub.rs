@@ -688,7 +688,7 @@ pub async fn evaluate_suggestions(
     items.retain(|s| {
         seen.insert(s.model.split(':').next().unwrap_or(&s.model).to_string())
     });
-    items.truncate(15);
+    items.truncate(40);
     let machine = if let Some(g) = host.gpus.first() {
         format!(
             "{} · GPU {}/{} GB · RAM {}/{} GB · disk {} GB free",

@@ -41,6 +41,9 @@ pub struct Geometry {
     pub hub: Option<PaneRect>,
     /// Hub tag lines in the details pane: (x, first-line y, visible count).
     pub hub_tags: Option<(u16, u16, u16)>,
+    /// Clickable Hub title controls: (x0, x1, key-equivalent) on the title row.
+    pub hub_title: Vec<(u16, u16, char)>,
+    pub hub_title_y: u16,
 }
 
 static GEOMETRY: Mutex<Geometry> = Mutex::new(Geometry::new());
@@ -56,6 +59,8 @@ impl Geometry {
             servers: None,
             hub: None,
             hub_tags: None,
+            hub_title: Vec::new(),
+            hub_title_y: 0,
         }
     }
 }
@@ -1009,7 +1014,7 @@ fn draw_details_pane(
         .areas::<3>(inner);
         frame.render_widget(Paragraph::new(info), info_z);
 
-        // Hub · HF: file list + popularity card (P pulls hf.co/…).
+        // Hub · HF: file list + per-file card (P pulls hf.co/…).
         if view.hub_source == crate::ops::hub::Source::HuggingFace {
             let kv = |k: &str, v: String| {
                 Line::from(vec![
@@ -1017,67 +1022,110 @@ fn draw_details_pane(
                     Span::raw(v),
                 ])
             };
-            let mut lines: Vec<Line<'static>> = Vec::new();
-            lines.push(kv("model", entry.name.clone()));
-            lines.push(kv("provider", "huggingface".to_string()));
+            let mut info: Vec<Line<'static>> = Vec::new();
+            info.push(kv("model", entry.name.clone()));
+            info.push(kv("provider", "huggingface".to_string()));
             if !entry.desc.is_empty() {
-                lines.push(kv("stats", entry.desc.clone()));
+                info.push(kv("stats", entry.desc.clone()));
             }
-            lines.push(Line::from(""));
+            let info_h = info.len() as u16 + 1;
+            let [info_z, files_z, hint_z] = Layout::vertical([
+                Constraint::Length(info_h),
+                Constraint::Min(0),
+                Constraint::Length(1),
+            ])
+            .areas::<3>(inner);
+            frame.render_widget(Paragraph::new(info), info_z);
+
             match &view.hf_files {
                 Some((n, files)) if n == &entry.name && !files.is_empty() => {
-                    lines.push(Line::from(Span::styled(
+                    let show_card = view.hub_side == super::HubSide::Tags
+                        && view.hub_tag_selected < files.len();
+                    // One line per file; reserve room for the card when shown.
+                    let vis = if show_card {
+                        ((files_z.height.saturating_sub(1)) as usize / 2).max(1)
+                    } else {
+                        (files_z.height.saturating_sub(1) as usize).max(1)
+                    };
+                    let start = view.hub_tag_selected.saturating_sub(vis.saturating_sub(1));
+                    let mut file_lines: Vec<Line<'static>> = Vec::new();
+                    file_lines.push(Line::from(Span::styled(
                         format!(
                             " gguf files ({} · {}) — ← list, j/k select",
                             files.len(),
-                            if view.hub_side == super::HubSide::Tags { "focused" } else { "→ focus" }
+                            if show_card { "focused" } else { "→ focus" }
                         ),
                         Style::new().fg(theme.dim),
                     )));
-                    let vis = (tags_z.height.saturating_sub(1) as usize).max(1);
-                    let start = view.hub_tag_selected.saturating_sub(vis - 1);
                     for (i, f) in files.iter().enumerate().skip(start).take(vis) {
                         let style = if i == view.hub_tag_selected {
                             Style::new().fg(theme.ok).bold()
                         } else {
                             Style::new().fg(theme.label)
                         };
-                        lines.push(Line::from(Span::styled(
+                        file_lines.push(Line::from(Span::styled(
                             format!(
-                                "  {} {}",
+                                "  {} {} · {}",
                                 if i == view.hub_tag_selected { "▸" } else { " " },
-                                f.tag
+                                truncate(&f.tag, tags_z.width.saturating_sub(16) as usize),
+                                crate::ui::format::fmt_bytes(f.size_bytes),
                             ),
                             style,
                         )));
-                        lines.push(Line::from(Span::styled(
-                            format!("     {}", crate::ui::format::fmt_bytes(f.size_bytes)),
-                            Style::new().fg(theme.dim),
-                        )));
                     }
+                    frame.render_widget(Paragraph::new(file_lines), files_z);
                     set_geometry(|g| {
-                        g.hub_tags = Some((tags_z.x, tags_z.y + 1, vis as u16));
+                        g.hub_tags = Some((files_z.x, files_z.y + 1, vis as u16));
                     });
+                    // Per-file card, anchored after the rendered list.
+                    if show_card {
+                        if let Some(f) = files.get(view.hub_tag_selected) {
+                            let rendered = files
+                                .len()
+                                .min(vis)
+                                .min(view.hub_tag_selected - start + 1) as u16;
+                            let card_y = files_z.y + rendered + 1;
+                            let card_h = hint_z.y.saturating_sub(card_y);
+                            if card_h > 2 {
+                                let card = Rect {
+                                    x: files_z.x,
+                                    y: card_y,
+                                    width: files_z.width,
+                                    height: card_h,
+                                };
+                                draw_hub_tag_card(
+                                    frame,
+                                    card,
+                                    theme,
+                                    entry,
+                                    f,
+                                    &[],
+                                    snap,
+                                );
+                            }
+                        }
+                    }
                 }
                 _ => {
-                    lines.push(Line::from(Span::styled(
-                        " ⏎ fetch gguf file list…",
-                        Style::new().fg(theme.dim),
-                    )));
+                    frame.render_widget(
+                        Paragraph::new(Line::from(Span::styled(
+                            " ⏎ fetch gguf file list…",
+                            Style::new().fg(theme.dim),
+                        ))),
+                        files_z,
+                    );
                     set_geometry(|g| g.hub_tags = None);
                 }
             }
-            lines.push(Line::from(Span::styled(
-                " P pull hf.co/<repo>:<file> via ollama",
-                Style::new().fg(theme.dim),
-            )));
             frame.render_widget(
-                Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }),
-                inner,
+                Paragraph::new(Line::from(Span::styled(
+                    " P pull hf.co/<repo>:<file> via ollama",
+                    Style::new().fg(theme.dim),
+                ))),
+                hint_z,
             );
             return;
         }
-
         match &view.hub_page {
             Some((n, page)) if n == &entry.name => {
                 // Tag list (compact) + full card for the SELECTED tag.
@@ -1464,15 +1512,35 @@ fn draw_hub_tab(
     theme: &Theme,
     view: &super::ViewState,
 ) {
-    let src_tag = match view.hub_source {
-        crate::ops::hub::Source::Ollama => "[o] ollama ◄ · [h] hf",
-        crate::ops::hub::Source::HuggingFace => "[o] ollama · [h] hf ◄",
-    };
-    let title = if view.hub_mode == super::HubMode::Suggest {
-        format!(" Hub · [b]rowse · [f]or you ◄ · e re-evaluate · {src_tag} ")
-    } else {
-        format!(" Hub · [b]rowse ◄ · [f]or you · {src_tag} ")
-    };
+    // Title segments with click targets: (text, active, Some(key-equivalent)).
+    let mut segs: Vec<(String, bool, Option<char>)> = vec![(" Hub · ".into(), false, None)];
+    match view.hub_mode {
+        super::HubMode::Browse => {
+            segs.push(("[b]rowse".into(), true, Some('b')));
+            segs.push((" · ".into(), false, None));
+            segs.push(("[f]or you".into(), false, Some('f')));
+        }
+        super::HubMode::Suggest => {
+            segs.push(("[b]rowse".into(), false, Some('b')));
+            segs.push((" · ".into(), false, None));
+            segs.push(("[f]or you".into(), true, Some('f')));
+            segs.push((" · ".into(), false, None));
+            segs.push(("e re-evaluate".into(), false, Some('e')));
+        }
+    }
+    segs.push((" · ".into(), false, None));
+    match view.hub_source {
+        crate::ops::hub::Source::Ollama => {
+            segs.push(("[o] ollama".into(), true, Some('o')));
+            segs.push((" · ".into(), false, None));
+            segs.push(("[h] hf".into(), false, Some('h')));
+        }
+        crate::ops::hub::Source::HuggingFace => {
+            segs.push(("[o] ollama".into(), false, Some('o')));
+            segs.push((" · ".into(), false, None));
+            segs.push(("[h] hf".into(), true, Some('h')));
+        }
+    }
     let status = if view.hub_loading || view.hub_suggest_loading {
         " · fetching…"
     } else {
@@ -1482,9 +1550,32 @@ fn draw_hub_tab(
             None => " · press r to fetch",
         }
     };
+    segs.push((format!("{status} "), false, None));
+
+    // Render segments, recording x-ranges for mouse clicks.
+    let mut title_spans: Vec<Span<'static>> = Vec::new();
+    let mut acts: Vec<(u16, u16, char)> = Vec::new();
+    let mut cx = area.x + 1;
+    for (text, active, action) in &segs {
+        let w = text.chars().count() as u16;
+        if let Some(c) = action {
+            acts.push((cx, cx + w.saturating_sub(1), *c));
+        }
+        let style = if *active {
+            Style::new().fg(theme.ok).bold()
+        } else {
+            Style::new().fg(theme.label)
+        };
+        title_spans.push(Span::styled(text.clone(), style));
+        cx += w;
+    }
+    set_geometry(|g| {
+        g.hub_title = acts;
+        g.hub_title_y = area.y;
+    });
     let block = Block::bordered()
         .border_set(border::ROUNDED)
-        .title(Span::styled(format!("{title}{status} "), Style::new().fg(theme.label).bold()))
+        .title(Line::from(title_spans))
         .border_style(Style::new().fg(theme.border));
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -1512,10 +1603,14 @@ fn draw_hub_suggest_tab(
         } else {
             " press f again / wait — evaluation runs once and is saved"
         };
-        frame.render_widget(Paragraph::new(vec![
-            Line::from(""),
-            Line::from(Span::styled(msg.to_string(), Style::new().fg(theme.dim))),
-        ]), inner);
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from(""),
+                Line::from(Span::styled(msg.to_string(), Style::new().fg(theme.dim))),
+            ]),
+            inner,
+        );
+        set_geometry(|g| g.hub = None); // no list yet: don't leak stale rects
         return;
     };
     let [sum_z, list_z] = Layout::vertical([Constraint::Length(2), Constraint::Min(0)])
