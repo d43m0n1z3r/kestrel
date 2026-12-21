@@ -1,17 +1,21 @@
 //! Hub — browse and search models available from the connected registry
-//! (ollama.com's server-rendered directory). Two scrapers + an offline
-//! curated fallback:
+//! (ollama.com's server-rendered directory), plus machine-based suggestions.
 //!
-//! - `search()` → `https://ollama.com/search?q=<query>` (model name + blurb)
-//! - `tags()`   → `https://ollama.com/library/<name>` (every `name:tag` href)
+//! - `search()`        → `https://ollama.com/search?q=<query>` / `/library`
+//! - `model_page()`    → `https://ollama.com/library/<name>`: description,
+//!   capability chips, and every tag with size / context / modalities.
+//! - `evaluate_suggestions()` → scores catalog tags against this machine
+//!   (GPU / CPU / RAM / disk) with (est) tok/s, %VRAM and a composite score.
 //!
-//! No regex dependency — plain href scanning. All network calls are
+//! No regex dependency — plain string scanning. All network calls are
 //! best-effort with short timeouts; failures degrade to the curated list.
 
 use crate::error::KestrelResult;
+use crate::model::HostInfo;
 
 const SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
 const SEARCH_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+const TAGS_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HubEntry {
@@ -29,6 +33,33 @@ pub struct HubCatalog {
     pub live: bool,
 }
 
+/// One tag variant of a model page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagInfo {
+    /// Tag without the model name, e.g. `4b`.
+    pub tag: String,
+    /// Download size in bytes (from the page's `3.4GB` label).
+    pub size_bytes: u64,
+    /// Native context window parsed from the page (`128K` → 131072).
+    pub ctx: Option<u64>,
+    /// Modalities text from the page (`Text, Image`).
+    pub modalities: String,
+}
+
+/// A full model directory page: description, capability chips, tag variants.
+#[derive(Debug, Clone, Default)]
+pub struct ModelPage {
+    pub name: String,
+    pub desc: String,
+    /// Capability chips shown on the page (`tools`, `vision`, `thinking`…).
+    pub caps: Vec<String>,
+    pub tags: Vec<TagInfo>,
+}
+
+// ---------------------------------------------------------------------------
+// Scrapers
+// ---------------------------------------------------------------------------
+
 /// Extract `href="/library/<name>"` targets from an HTML page.
 fn extract_library_hrefs(html: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -38,7 +69,7 @@ fn extract_library_hrefs(html: &str) -> Vec<String> {
         if let Some(end) = rest.find('"') {
             let target = &rest[..end];
             // Model hrefs are bare names (tags carry a ':' — those belong to
-            // the per-model tag scrape).
+            // the per-model page scrape).
             if !target.is_empty()
                 && !target.contains(':')
                 && !target.contains('/')
@@ -55,6 +86,7 @@ fn extract_library_hrefs(html: &str) -> Vec<String> {
 }
 
 /// Extract `href="/library/<name>:<tag>"` targets (deduped, order kept).
+#[cfg(test)]
 fn extract_tag_hrefs(html: &str, name: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut rest = html;
@@ -74,8 +106,7 @@ fn extract_tag_hrefs(html: &str, name: &str) -> Vec<String> {
     out
 }
 
-/// Search the live directory. Names only — descriptions come from the same
-/// page's link text when present (best-effort, empty allowed).
+/// Search the live directory. Names only — details live on the model page.
 pub async fn search(query: &str) -> KestrelResult<HubCatalog> {
     let q = query.trim();
     let url = if q.is_empty() {
@@ -102,46 +133,123 @@ pub async fn search(query: &str) -> KestrelResult<HubCatalog> {
     Ok(HubCatalog { query: q.to_string(), entries, live: true })
 }
 
-/// Fetch the tag list for one model (e.g. `gemma3` → [latest, 1b, 4b, …]).
-pub async fn tags(name: &str) -> KestrelResult<Vec<String>> {
+/// Parse the size/context/modality row that follows a tag link
+/// (`3.4GB · 128K context window · Text, Image · 2 months ago`).
+fn parse_size_row(html: &str) -> Option<(u64, Option<u64>, String)> {
+    let bytes_idx = html.find('·')?;
+    let start = html[..bytes_idx]
+        .rfind('>')
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let seg: String = html[start..].chars().take(120).collect();
+    let mut parts = seg.split('·');
+    let size_part = parts.next()?.trim();
+    let (num, unit) = size_part.split_at(size_part.len().saturating_sub(2));
+    let value: f64 = num.trim().parse().ok()?;
+    let mult = match unit.trim() {
+        "GB" => 1e9,
+        "MB" => 1e6,
+        "TB" => 1e12,
+        _ => return None,
+    };
+    let size = (value * mult) as u64;
+    let ctx_part = parts.next().unwrap_or("").trim();
+    let ctx = ctx_part.trim_end_matches("context window").trim().parse_ctx_label();
+    let mods = parts.next().unwrap_or("").trim().to_string();
+    Some((size, ctx, mods))
+}
+
+trait CtxParse {
+    fn parse_ctx_label(&self) -> Option<u64>;
+}
+impl CtxParse for str {
+    fn parse_ctx_label(&self) -> Option<u64> {
+        let s = self.trim();
+        if s.is_empty() {
+            return None;
+        }
+        let (num, unit) = s.split_at(s.len().saturating_sub(1));
+        let n: u64 = num.parse().ok()?;
+        match unit {
+            "K" => Some(n * 1024),
+            "M" => Some(n * 1_048_576),
+            _ => s.parse().ok(),
+        }
+    }
+}
+
+pub(crate) fn parse_model_page(html: &str, name: &str) -> KestrelResult<ModelPage> {
+    let desc = html
+        .find("<meta name=\"description\" content=\"")
+        .and_then(|i| {
+            let rest = &html[i + "<meta name=\"description\" content=\"".len()..];
+            rest.find('"').map(|e| rest[..e].to_string())
+        })
+        .unwrap_or_default();
+    let caps = ["tools", "vision", "thinking", "audio", "code", "embedding"]
+        .iter()
+        .filter(|c| html.contains(&format!(">{c}<")))
+        .map(|c| c.to_string())
+        .collect();
+
+    let mut tags: Vec<TagInfo> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut rest = html;
+    let prefix = format!("href=\"/library/{name}:");
+    while let Some(pos) = rest.find(&prefix) {
+        rest = &rest[pos + prefix.len()..];
+        let Some(end) = rest.find('"') else { break };
+        let tag = rest[..end].to_string();
+        // The size row follows within ~900 bytes of the tag link.
+        let tail: String = rest[end..].chars().take(900).collect();
+        rest = &rest[end..];
+        if tag.is_empty() || !seen.insert(tag.clone()) {
+            continue;
+        }
+        if let Some((size, ctx, mods)) = parse_size_row(&tail) {
+            tags.push(TagInfo { tag, size_bytes: size, ctx, modalities: mods });
+        }
+    }
+    Ok(ModelPage { name: name.to_string(), desc, caps, tags })
+}
+
+pub async fn model_page(name: &str) -> KestrelResult<ModelPage> {
     let client = reqwest::Client::builder()
         .timeout(SEARCH_TIMEOUT)
         .user_agent("kestrel/0.1")
         .build()?;
     let url = format!("https://ollama.com/library/{}", urlencode(name));
     let body = client.get(&url).send().await?.text().await?;
-    let tags = extract_tag_hrefs(&body, name);
-    if tags.is_empty() {
+    let page = parse_model_page(&body, name)?;
+    if page.tags.is_empty() {
         return Err(crate::error::KestrelError::Runtime(format!(
             "hub: no tags found for `{name}`"
         )));
     }
-    Ok(tags)
+    Ok(page)
 }
 
-/// Tags cache (10-min TTL) — auto-fetching on selection change must not
+/// Pages cache (10-min TTL) — auto-fetching on selection change must not
 /// re-hit the registry every time the user arrows back to a model.
-const TAGS_TTL: std::time::Duration = std::time::Duration::from_secs(600);
-
-pub async fn tags_cached(name: &str) -> KestrelResult<Vec<String>> {
+pub async fn model_page_cached(name: &str) -> KestrelResult<ModelPage> {
     use std::collections::HashMap;
     use std::sync::Mutex;
-    static CACHE: Mutex<Option<HashMap<String, (std::time::Instant, Vec<String>)>>> =
+    static CACHE: Mutex<Option<HashMap<String, (std::time::Instant, ModelPage)>>> =
         Mutex::new(None);
     if let Ok(guard) = CACHE.lock() {
-        if let Some((at, tags)) = guard.as_ref().and_then(|m| m.get(name)) {
+        if let Some((at, page)) = guard.as_ref().and_then(|m| m.get(name)) {
             if at.elapsed() < TAGS_TTL {
-                return Ok(tags.clone());
+                return Ok(page.clone());
             }
         }
     }
-    let tags = tags(name).await?;
+    let page = model_page(name).await?;
     if let Ok(mut guard) = CACHE.lock() {
         guard
             .get_or_insert_with(HashMap::new)
-            .insert(name.to_string(), (std::time::Instant::now(), tags.clone()));
+            .insert(name.to_string(), (std::time::Instant::now(), page.clone()));
     }
-    Ok(tags)
+    Ok(page)
 }
 
 fn urlencode(s: &str) -> String {
@@ -220,6 +328,197 @@ pub async fn search_cached(query: &str) -> KestrelResult<HubCatalog> {
     Ok(cat)
 }
 
+// ---------------------------------------------------------------------------
+// Machine-based suggestions
+// ---------------------------------------------------------------------------
+
+/// Where a candidate tag would run on this machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fit {
+    Gpu,
+    Mixed,
+    Cpu,
+    No,
+}
+
+impl Fit {
+    pub fn label(self) -> &'static str {
+        match self {
+            Fit::Gpu => "GPU",
+            Fit::Mixed => "MIXED",
+            Fit::Cpu => "CPU",
+            Fit::No => "NO",
+        }
+    }
+    fn points(self) -> f64 {
+        match self {
+            Fit::Gpu => 50.0,
+            Fit::Mixed => 28.0,
+            Fit::Cpu => 12.0,
+            Fit::No => 0.0,
+        }
+    }
+}
+
+/// One scored `model:tag` candidate.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Suggestion {
+    pub model: String,
+    pub size_bytes: u64,
+    /// Parameter count guessed from the quantized size (~Q4 bits/weight).
+    pub params_est_b: f64,
+    pub ctx: Option<u64>,
+    pub gpu_tok_s: Option<f64>,
+    pub cpu_tok_s: f64,
+    /// Weights as a share of total VRAM (0..=100+).
+    pub vram_pct: f64,
+    pub fit: Fit,
+    pub score: f64,
+}
+
+/// The saved machine evaluation: what was measured + the ranked suggestions.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SuggestReport {
+    pub evaluated_at: chrono::DateTime<chrono::Utc>,
+    /// One-line machine summary the evaluation was based on.
+    pub machine: String,
+    pub items: Vec<Suggestion>,
+}
+
+/// Assumed bytes-per-parameter for a typical Q4-class quant (used only to
+/// guess parameter counts for remote models — always labeled `est`).
+const EST_BYTES_PER_PARAM: f64 = 0.6;
+
+fn classify(size_bytes: u64, host: &HostInfo) -> Fit {
+    let vram = host.gpus.iter().map(|g| g.vram_total_bytes).sum::<u64>();
+    let compute_buffer: u64 = 600 * 1024 * 1024;
+    let disk_ok = {
+        let free = host.disk_total_bytes.saturating_sub(host.disk_used_bytes);
+        free == 0 || free > size_bytes
+    };
+    if !disk_ok {
+        return Fit::No;
+    }
+    if vram > 0 && size_bytes + compute_buffer <= vram {
+        Fit::Gpu
+    } else if size_bytes * 10 <= host.ram_total_bytes * 7 {
+        Fit::Mixed
+    } else if size_bytes * 10 <= host.ram_total_bytes * 9 {
+        Fit::Cpu
+    } else {
+        Fit::No
+    }
+}
+
+/// Score one tag against the machine.
+fn score_tag(model: &str, tag: &TagInfo, host: &HostInfo) -> Suggestion {
+    let params_est_b = tag.size_bytes as f64 / (EST_BYTES_PER_PARAM * 1e9);
+    let asset = crate::model::ModelAsset {
+        canonical_id: format!("{}:{}", model, tag.tag),
+        display_name: format!("{}:{}", model, tag.tag),
+        provider_refs: vec![],
+        storage_paths: vec![],
+        family: None,
+        architecture: None,
+        param_count_b: Some(params_est_b),
+        format: crate::model::ModelFormat::Gguf,
+        quantization: None,
+        apparent_bytes: tag.size_bytes,
+        unique_bytes: tag.size_bytes,
+        content_hash: None,
+        dedupe_group_id: None,
+        context_max: tag.ctx,
+        modalities: vec![],
+        capabilities: vec![],
+        companion_files: vec![],
+        license: None,
+        integrity_status: crate::model::IntegrityStatus::Ok,
+        last_modified: None,
+        last_used_at: None,
+    };
+    let gpu = host.gpus.first();
+    let speed = crate::hw::fit::estimate_speed(&asset, gpu);
+    let vram_total: u64 = host.gpus.iter().map(|g| g.vram_total_bytes).sum();
+    let vram_pct = if vram_total > 0 {
+        tag.size_bytes as f64 / vram_total as f64 * 100.0
+    } else {
+        100.0
+    };
+    let fit = classify(tag.size_bytes, host);
+    let params_score = (params_est_b.min(70.0) / 70.0) * 30.0;
+    let speed_score = (speed.gpu_tok_s.unwrap_or(0.0).min(60.0) / 60.0) * 20.0;
+    let ctx_score = tag.ctx.map(|c| (c >= 32_768).then_some(5.0).unwrap_or(0.0)).unwrap_or(0.0);
+    let score = fit.points() + params_score + speed_score + ctx_score;
+    Suggestion {
+        model: format!("{}:{}", model, tag.tag),
+        size_bytes: tag.size_bytes,
+        params_est_b,
+        ctx: tag.ctx,
+        gpu_tok_s: speed.gpu_tok_s,
+        cpu_tok_s: speed.cpu_tok_s,
+        vram_pct,
+        fit,
+        score,
+    }
+}
+
+/// Evaluate the catalog's top `limit` models against this machine: fetch each
+/// model page (cached), score every tag, keep the best tag per model, rank.
+pub async fn evaluate_suggestions(
+    names: &[String],
+    host: &HostInfo,
+    limit: usize,
+) -> KestrelResult<SuggestReport> {
+    let mut items: Vec<Suggestion> = Vec::new();
+    for name in names.iter().take(limit) {
+        if let Ok(page) = model_page_cached(name).await {
+            let mut best: Option<Suggestion> = None;
+            for tag in &page.tags {
+                if tag.size_bytes < 200 * 1024 * 1024 {
+                    continue; // skip sub-0.2GB toy variants
+                }
+                let s = score_tag(name, tag, host);
+                if s.fit == Fit::No {
+                    continue;
+                }
+                if best.as_ref().map(|b| s.score > b.score).unwrap_or(true) {
+                    best = Some(s);
+                }
+            }
+            if let Some(s) = best {
+                items.push(s);
+            }
+        }
+    }
+    items.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    items.truncate(15);
+    let machine = if let Some(g) = host.gpus.first() {
+        format!(
+            "{} · GPU {}/{} GB · RAM {}/{} GB · disk {} GB free",
+            host.cpu_model,
+            g.vram_used_bytes / 1_000_000_000,
+            g.vram_total_bytes / 1_000_000_000,
+            host.ram_used_bytes / 1_000_000_000,
+            host.ram_total_bytes / 1_000_000_000,
+            host.disk_total_bytes.saturating_sub(host.disk_used_bytes) / 1_000_000_000,
+        )
+    } else {
+        format!(
+            "{} · RAM {}/{} GB · disk {} GB free",
+            host.cpu_model,
+            host.ram_used_bytes / 1_000_000_000,
+            host.ram_total_bytes / 1_000_000_000,
+            host.disk_total_bytes.saturating_sub(host.disk_used_bytes) / 1_000_000_000,
+        )
+    };
+    Ok(SuggestReport {
+        evaluated_at: chrono::Utc::now(),
+        machine,
+        items,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,6 +544,28 @@ mod tests {
     }
 
     #[test]
+    fn parses_model_page_with_sizes_ctx_and_caps() {
+        let html = r#"<html><head><meta name="description" content="A test model."></head><body>
+            <span>vision</span>
+            <a href="/library/gemma3:4b">4b</a>
+            <div>3.4GB · 128K context window · Text, Image · 2 months ago</div>
+            <a href="/library/gemma3:270m">270m</a>
+            <div>292MB · 32K context window · Text · 2 months ago</div>
+        </body></html>"#;
+        let page = parse_model_page(html, "gemma3").unwrap();
+        assert_eq!(page.desc, "A test model.");
+        assert!(page.caps.contains(&"vision".to_string()));
+        assert_eq!(page.tags.len(), 2);
+        let t4 = page.tags.iter().find(|t| t.tag == "4b").unwrap();
+        assert_eq!(t4.size_bytes, 3_400_000_000);
+        assert_eq!(t4.ctx, Some(131_072));
+        assert_eq!(t4.modalities, "Text, Image");
+        let t270 = page.tags.iter().find(|t| t.tag == "270m").unwrap();
+        assert_eq!(t270.size_bytes, 292_000_000);
+        assert_eq!(t270.ctx, Some(32_768));
+    }
+
+    #[test]
     fn urlencodes_query_but_keeps_colon() {
         assert_eq!(urlencode("code llama"), "code%20llama");
         assert_eq!(urlencode("gemma3:12b"), "gemma3:12b");
@@ -256,5 +577,64 @@ mod tests {
         let cat = curated_catalog();
         assert!(cat.entries.iter().any(|e| e.name == "gemma3"));
         assert!(!cat.live);
+    }
+
+    fn host(vram: u64, ram: u64, disk_free: u64) -> HostInfo {
+        HostInfo {
+            os: "linux".into(),
+            gpus: vec![crate::model::Gpu {
+                index: 0,
+                name: "Test GPU".into(),
+                vram_used_bytes: 0,
+                vram_total_bytes: vram,
+                temperature_c: None,
+                power_watts: None,
+            }],
+            ram_used_bytes: 0,
+            ram_total_bytes: ram,
+            disk_used_bytes: 0,
+            disk_total_bytes: disk_free + 1_000_000_000,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn scoring_prefers_full_gpu_fit_and_speed() {
+        let h = host(8_000_000_000, 16_000_000_000, 100_000_000_000);
+        let small = score_tag("m", &TagInfo {
+            tag: "2b".into(),
+            size_bytes: 1_600_000_000,
+            ctx: Some(32_768),
+            modalities: "Text".into(),
+        }, &h);
+        let medium = score_tag("m", &TagInfo {
+            tag: "13b".into(),
+            size_bytes: 10_000_000_000,
+            ctx: Some(32_768),
+            modalities: "Text".into(),
+        }, &h);
+        let huge = score_tag("m", &TagInfo {
+            tag: "70b".into(),
+            size_bytes: 40_000_000_000,
+            ctx: Some(32_768),
+            modalities: "Text".into(),
+        }, &h);
+        assert_eq!(small.fit, Fit::Gpu);
+        assert!(small.vram_pct < 100.0);
+        assert_eq!(medium.fit, Fit::Mixed, "10 GB on 8 GB VRAM / 16 GB RAM");
+        assert_eq!(huge.fit, Fit::No, "40 GB cannot fit 16 GB RAM");
+        assert!(small.score > medium.score && medium.score > huge.score);
+    }
+
+    #[test]
+    fn no_fit_when_disk_cannot_hold_the_model() {
+        let h = host(8_000_000_000, 16_000_000_000, 1_000_000_000);
+        let s = score_tag("m", &TagInfo {
+            tag: "27b".into(),
+            size_bytes: 17_000_000_000,
+            ctx: Some(32_768),
+            modalities: "Text".into(),
+        }, &h);
+        assert_eq!(s.fit, Fit::No);
     }
 }

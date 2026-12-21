@@ -2,7 +2,30 @@
 
 All notable changes to this project will be documented in this file.
 
-## [0.1.0] — 2026-12-22
+## [0.1.0] — 2026-12-23
+
+### UX round 17 — machine suggestions, tag cards, provider column, hw cadence
+
+- **Hub · For You (`f`)**: machine-based model suggestions in a sub-tab.
+  `f` evaluates once and SAVES the report for navigation (disk, GPU, RAM,
+  CPU), `e` re-evaluates, `b` returns to browse. The top-24 registry models
+  are page-scraped (cached 10 min), every tag scored against the machine:
+  **(est) tok/s** (GPU + CPU via the memory-bandwidth model), **(est)
+  %VRAM**, **FIT** (GPU / MIXED / CPU / NO from VRAM+RAM+disk), and a
+  composite **SCORE** (fit 50 + params 30 + speed 20 + ctx 5). Verified
+  live on this machine: `phi3:latest` 3.7B → ~61 t/s GPU, 34% VRAM, GPU,
+  score 77.
+- **Tag cards in browse**: selecting a tag (→ or click) shows a card with
+  the model description, params (est from size), that tag's size, (est)
+  tok/s, (est) %VRAM, caps (page chips + modalities), the page's real
+  **ctx max**, a **ctx suggestion** for this GPU/RAM, and the sub-agents
+  line.
+- **Browse columns**: MODEL + PROVIDER (description moved into the
+  details/cards).
+- **Hardware cadence control**: `H` cycles 250/500/1000/2000 ms, applies
+  live (the refresher ticks no slower than the cadence), and saves to
+  `~/.config/kestrel/tui.toml` (separate file — your config.toml is never
+  rewritten). Footer shows the current value.
 
 ### UX round 16 — hub scrolling that behaves like a page
 

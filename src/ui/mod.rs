@@ -31,6 +31,9 @@ use render::Focus;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Hardware refresh cadence in ms — shared refresher ⇄ `H` key handler.
+pub static HW_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1000);
+
 /// One input event from the reader thread — keyboard OR mouse.
 #[derive(Debug, Clone, Copy)]
 pub enum InputEvent {
@@ -71,7 +74,7 @@ pub struct ViewState {
     pub hub_models: Option<crate::ops::hub::HubCatalog>,
     pub hub_selected: usize,
     pub hub_loading: bool,
-    pub hub_tags: Option<(String, Vec<String>)>,
+    pub hub_page: Option<(String, crate::ops::hub::ModelPage)>,
     pub hub_tag_selected: usize,
     /// Which half of the Hub owns j/k: the model list or the tag list.
     pub hub_side: HubSide,
@@ -83,6 +86,24 @@ pub struct ViewState {
     /// the content and the highlight keeps its screen position; j/k move the
     /// highlight and scroll only when it hits an edge).
     pub hub_window: usize,
+    /// Hub sub-mode: Browse (registry) vs For You (machine suggestions).
+    pub hub_mode: HubMode,
+    /// Saved machine evaluation ("For You") — computed once, kept for
+    /// navigation, re-runnable.
+    pub hub_suggest: Option<crate::ops::hub::SuggestReport>,
+    /// Current hardware refresh cadence (ms) — `H` cycles + saves.
+    pub hw_ms: u64,
+    pub hub_suggest_loading: bool,
+    pub sug_selected: usize,
+    pub sug_window: usize,
+}
+
+/// Hub sub-modes: browse the registry, or ranked suggestions for this machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HubMode {
+    #[default]
+    Browse,
+    Suggest,
 }
 
 /// Hub internal focus: ← list, → tags.
@@ -110,7 +131,7 @@ impl ViewState {
     }
 }
 impl ViewState {
-    fn new() -> Self {
+    fn new(hw_ms: u64) -> Self {
         Self {
             focus: Focus::Models,
             tab: 0,
@@ -127,13 +148,19 @@ impl ViewState {
             hub_models: None,
             hub_selected: 0,
             hub_loading: false,
-            hub_tags: None,
+            hub_page: None,
             hub_tag_selected: 0,
             hub_side: HubSide::List,
             hub_search: String::new(),
             hub_searching: false,
             hub_input: String::new(),
             hub_window: 0,
+            hub_mode: HubMode::Browse,
+            hub_suggest: None,
+            hub_suggest_loading: false,
+            hw_ms,
+            sug_selected: 0,
+            sug_window: 0,
         }
     }
 
@@ -178,6 +205,8 @@ pub enum Action {
     HubTags(String),
     /// Hub: pull a remote model (`name` or `name:tag`) via the ollama API.
     HubPull(String),
+    /// Hub: (re)run the machine-based suggestion evaluation.
+    HubSuggest,
 }
 
 /// A modal confirmation: the action to run on `y` and what to tell the user.
@@ -191,6 +220,9 @@ pub struct Confirm {
 
 /// Run the interactive TUI until the user quits (`q` / Ctrl+C).
 pub async fn run(interval: Duration) -> KestrelResult<()> {
+    // Hardware refresh cadence (250/500/1000/2000 ms, `H` cycles + saves).
+    let prefs = crate::config::TuiPrefs::load();
+    HW_MS.store(prefs.hw_interval_ms, std::sync::atomic::Ordering::Relaxed);
     let no_color = std::env::var_os("NO_COLOR").is_some();
     let theme = theme::Theme::detect(no_color);
 
@@ -202,7 +234,7 @@ pub async fn run(interval: Duration) -> KestrelResult<()> {
     }
 
     let data: Shared<Option<Snapshot>> = Arc::new(Mutex::new(None));
-    let view: Shared<ViewState> = Arc::new(Mutex::new(ViewState::new()));
+    let view: Shared<ViewState> = Arc::new(Mutex::new(ViewState::new(prefs.hw_interval_ms)));
 
     let (data_tx, mut data_rx) = tokio::sync::mpsc::unbounded_channel::<Snapshot>();
     let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel::<InputEvent>();
@@ -252,21 +284,27 @@ pub async fn run(interval: Duration) -> KestrelResult<()> {
             let mut last: Snapshot = Snapshot::empty(Default::default());
             let mut forced = true; // first iteration scans everything
             let mut last_provider_scan = Instant::now() - provider_cadence;
+            let mut last_hw_scan = Instant::now();
             loop {
-                // Hardware (fast path) — every iteration.
-                {
-                    let mut m = last.clone();
-                    match crate::hw::collector().collect_lean().await {
-                        Ok(hw) => m.host = hw.host,
-                        Err(e) => {
-                            if !m.warnings.iter().any(|w| w.starts_with("hw:")) {
-                                m.warnings.push(format!("hw: {e}"));
+                // Hardware rides its own configurable cadence (`H` cycles it).
+                let hw_due = forced || last_hw_scan.elapsed().as_millis() as u64
+                    >= HW_MS.load(std::sync::atomic::Ordering::Relaxed);
+                if hw_due {
+                    {
+                        let mut m = last.clone();
+                        match crate::hw::collector().collect_lean().await {
+                            Ok(hw) => m.host = hw.host,
+                            Err(e) => {
+                                if !m.warnings.iter().any(|w| w.starts_with("hw:")) {
+                                    m.warnings.push(format!("hw: {e}"));
+                                }
                             }
                         }
+                        m.generated_at = Utc::now();
+                        let _ = data_tx.send(m.clone());
+                        last = m;
                     }
-                    m.generated_at = Utc::now();
-                    let _ = data_tx.send(m.clone());
-                    last = m;
+                    last_hw_scan = Instant::now();
                 }
 
                 // Providers — on cadence OR when forced.
@@ -289,9 +327,14 @@ pub async fn run(interval: Duration) -> KestrelResult<()> {
 
                 // Wait for the next trigger; a notification short-circuits the
                 // sleep and forces a full scan next iteration.
+                // Tick no slower than the hardware cadence so `H`=250ms is
+                // actually honored.
+                let tick = interval
+                    .min(Duration::from_millis(HW_MS.load(std::sync::atomic::Ordering::Relaxed)))
+                    .max(Duration::from_millis(100));
                 forced = tokio::select! {
                     _ = refresh.notified() => true,
-                    _ = tokio::time::sleep(interval) => false,
+                    _ = tokio::time::sleep(tick) => false,
                 };
             }
         });
@@ -525,7 +568,7 @@ async fn event_loop(
                                     v.hub_models = Some(cat);
                                     v.hub_selected = 0;
                                     v.hub_window = 0;
-                                    v.hub_tags = None;
+                                    v.hub_page = None;
                                     v.hub_tag_selected = 0;
                                     v.hub_loading = false;
                                 }
@@ -540,10 +583,10 @@ async fn event_loop(
                     Action::HubTags(name) => {
                         let view = view.clone();
                         tokio::spawn(async move {
-                            match crate::ops::hub::tags_cached(&name).await {
-                                Ok(tags) => {
+                            match crate::ops::hub::model_page_cached(&name).await {
+                                Ok(page) => {
                                     let mut v = view.lock().unwrap();
-                                    v.hub_tags = Some((name.clone(), tags));
+                                    v.hub_page = Some((name.clone(), page));
                                     v.hub_tag_selected = 0;
                                     v.hub_loading = false;
                                 }
@@ -591,6 +634,44 @@ async fn event_loop(
                                 Err(e) => view.lock().unwrap().flash_err(format!("pull: {e}")),
                             }
                             refresh.notify_one();
+                        });
+                    }
+                    Action::HubSuggest => {
+                        let view = view.clone();
+                        let host = data
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .map(|s| s.host.clone())
+                            .unwrap_or_default();
+                        tokio::spawn(async move {
+                            let names: Vec<String> = {
+                                let v = view.lock().unwrap();
+                                v.hub_models
+                                    .as_ref()
+                                    .map(|c| c.entries.iter().take(24).map(|e| e.name.clone()).collect())
+                                    .unwrap_or_default()
+                            };
+                            if names.is_empty() {
+                                let mut v = view.lock().unwrap();
+                                v.hub_suggest_loading = false;
+                                v.flash_err("hub suggestions: fetch the catalog first (r)");
+                                return;
+                            }
+                            match crate::ops::hub::evaluate_suggestions(&names, &host, 24).await {
+                                Ok(report) => {
+                                    let mut v = view.lock().unwrap();
+                                    v.hub_suggest = Some(report);
+                                    v.hub_suggest_loading = false;
+                                    v.sug_selected = 0;
+                                    v.sug_window = 0;
+                                }
+                                Err(e) => {
+                                    let mut v = view.lock().unwrap();
+                                    v.hub_suggest_loading = false;
+                                    v.flash_err(format!("hub suggestions: {e}"));
+                                }
+                            }
                         });
                     }
                     Action::Free => {
@@ -713,7 +794,7 @@ fn handle_key(
                 view.hub_search = view.hub_input.clone();
                 view.hub_selected = 0;
                 view.hub_window = 0;
-                view.hub_tags = None;
+                view.hub_page = None;
                 view.hub_tag_selected = 0;
                 view.hub_side = HubSide::List;
                 view.hub_loading = true;
@@ -798,10 +879,27 @@ fn handle_key(
                 view.srv_selected += 1;
                 let n = snap.map(|s| s.providers.len()).unwrap_or(0);
                 view.srv_selected = view.srv_selected.min(n.saturating_sub(1));
+            } else if hub_focus && view.hub_mode == HubMode::Suggest {
+                // For-You list: move the selection with edge-scrolling.
+                let vis = hub_visible_rows().max(1);
+                let len = view
+                    .hub_suggest
+                    .as_ref()
+                    .map(|r| r.items.len())
+                    .unwrap_or(0);
+                let new = (view.sug_selected as i64 + 1).clamp(0, len.saturating_sub(1) as i64)
+                    as usize;
+                if new >= view.sug_window + vis {
+                    view.sug_window = new + 1 - vis;
+                }
+                if new < view.sug_window {
+                    view.sug_window = new;
+                }
+                view.sug_selected = new;
             } else if hub_focus && view.hub_side == HubSide::Tags {
-                if let Some((_, tags)) = &view.hub_tags {
+                if let Some((_, page)) = &view.hub_page {
                     view.hub_tag_selected =
-                        (view.hub_tag_selected + 1).min(tags.len().saturating_sub(1));
+                        (view.hub_tag_selected + 1).min(page.tags.len().saturating_sub(1));
                 }
             } else if hub_focus {
                 hub_move_selection(&mut view, 1);
@@ -821,6 +919,17 @@ fn handle_key(
                 view.inv_selected = view.inv_selected.saturating_sub(1);
             } else if servers_focus {
                 view.srv_selected = view.srv_selected.saturating_sub(1);
+            } else if hub_focus && view.hub_mode == HubMode::Suggest {
+                let _len = view
+                    .hub_suggest
+                    .as_ref()
+                    .map(|r| r.items.len())
+                    .unwrap_or(0);
+                let new = view.sug_selected.saturating_sub(1);
+                if new < view.sug_window {
+                    view.sug_window = new;
+                }
+                view.sug_selected = new;
             } else if hub_focus && view.hub_side == HubSide::Tags {
                 view.hub_tag_selected = view.hub_tag_selected.saturating_sub(1);
             } else if hub_focus {
@@ -835,7 +944,7 @@ fn handle_key(
         }
         // Hub: → focuses the tag list, ← returns to the model list.
         K::Right if hub_focus => {
-            if view.hub_tags.is_some() {
+            if view.hub_page.is_some() {
                 view.hub_side = HubSide::Tags;
             } else {
                 view.flash_err("hub: press ⏎ first to fetch tag variants");
@@ -851,9 +960,9 @@ fn handle_key(
             Action::None
         }
         K::Char(']') if hub_focus => {
-            if let Some((_, tags)) = &view.hub_tags {
+            if let Some((_, page)) = &view.hub_page {
                 view.hub_tag_selected =
-                    (view.hub_tag_selected + 1).min(tags.len().saturating_sub(1));
+                    (view.hub_tag_selected + 1).min(page.tags.len().saturating_sub(1));
             }
             Action::None
         }
@@ -910,6 +1019,28 @@ fn handle_key(
         K::Char('\\') if hub_focus => {
             view.hub_searching = true;
             view.hub_input = view.hub_search.clone();
+            Action::None
+        }
+        // Hub sub-modes: b browse · f for-you (suggestions) · e re-evaluate.
+        K::Char('b') if hub_focus => {
+            view.hub_mode = HubMode::Browse;
+            Action::None
+        }
+        K::Char('f') if hub_focus => {
+            view.hub_mode = HubMode::Suggest;
+            if view.hub_suggest.is_none() && !view.hub_suggest_loading {
+                view.hub_suggest_loading = true;
+                return Action::HubSuggest;
+            }
+            Action::None
+        }
+        K::Char('e') if hub_focus => {
+            if view.hub_mode == HubMode::Suggest {
+                view.hub_suggest_loading = true;
+                view.sug_selected = 0;
+                view.sug_window = 0;
+                return Action::HubSuggest;
+            }
             Action::None
         }
         K::Char('s') if !servers_focus => {
@@ -1019,6 +1150,18 @@ fn handle_key(
                 }
             }
         }
+        K::Char('H') => {
+            let mut prefs = crate::config::TuiPrefs::load();
+            prefs.cycle_hw_interval();
+            let ms = prefs.hw_interval_ms;
+            HW_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+            view.hw_ms = ms;
+            match prefs.save() {
+                Ok(()) => view.flash_ok(format!("hardware refresh: {ms} ms (saved)")),
+                Err(e) => view.flash_err(format!("hw: {ms} ms (save failed: {e})")),
+            }
+            Action::None
+        }
         K::Char('E') => {
             view.ask(
                 Action::Free,
@@ -1093,16 +1236,34 @@ fn handle_key(
             Action::None
         }
         // `P` pull/update — ollama tags only (GGUF files are already on disk).
+        K::Char('P') if hub_focus && view.hub_mode == HubMode::Suggest => {
+            let target = view
+                .hub_suggest
+                .as_ref()
+                .and_then(|r| r.items.get(view.sug_selected))
+                .map(|s| s.model.clone());
+            let Some(target) = target else {
+                view.flash_err("hub: nothing selected");
+                return Action::None;
+            };
+            view.ask(
+                Action::HubPull(target.clone()),
+                format!("Pull `{target}` from the ollama registry?"),
+                false,
+            );
+            Action::None
+        }
         K::Char('P') if hub_focus => {
             let Some(name) = hub_selected_name(&view) else {
                 view.flash_err("hub: nothing selected");
                 return Action::None;
             };
-            let target = match &view.hub_tags {
-                Some((n, tags))
-                    if n == &name && tags.get(view.hub_tag_selected).is_some() =>
-                {
-                    format!("{name}:{}", tags[view.hub_tag_selected])
+            let target = match &view.hub_page {
+                Some((n, page)) if n == &name => {
+                    match page.tags.get(view.hub_tag_selected) {
+                        Some(t) => format!("{name}:{}", t.tag),
+                        None => name,
+                    }
                 }
                 _ => name,
             };
@@ -1190,7 +1351,7 @@ fn hub_selected_name(view: &ViewState) -> Option<String> {
 fn hub_maybe_fetch_tags(view: &ViewState) -> Option<Action> {
     let name = hub_selected_name(view)?;
     let need_fetch = view
-        .hub_tags
+        .hub_page
         .as_ref()
         .map(|(n, _)| n != &name)
         .unwrap_or(true);

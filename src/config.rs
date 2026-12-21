@@ -151,6 +151,15 @@ impl Config {
         dirs_fallback().join("kestrel").join("config.toml")
     }
 
+    /// TUI settings file (`tui.toml`, next to config.toml) — kept separate so
+    /// saving a TUI preference never rewrites the user's hand-authored
+    /// config.toml.
+    pub fn tui_prefs_path() -> PathBuf {
+        let mut p = Self::path();
+        p.set_file_name("tui.toml");
+        p
+    }
+
     /// Write a commented starter config (used by `kestrel config init`).
     pub fn starter_toml() -> &'static str {
         r###"# kestrel configuration
@@ -216,6 +225,86 @@ disk_free_min_gb = 20
             }
         }
         out
+    }
+}
+
+/// Persistent TUI preferences (`tui.toml`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TuiPrefs {
+    /// Hardware refresh cadence in ms. One of 250 / 500 / 1000 / 2000 —
+    /// off-enum values snap to the nearest allowed step.
+    #[serde(default = "default_hw_interval_ms")]
+    pub hw_interval_ms: u64,
+}
+
+fn default_hw_interval_ms() -> u64 {
+    1000
+}
+
+pub const HW_INTERVAL_STEPS: [u64; 4] = [250, 500, 1000, 2000];
+
+impl Default for TuiPrefs {
+    fn default() -> Self {
+        Self { hw_interval_ms: default_hw_interval_ms() }
+    }
+}
+
+impl TuiPrefs {
+    pub fn path() -> PathBuf {
+        let mut p = Config::path();
+        p.set_file_name("tui.toml");
+        p
+    }
+
+    pub fn load() -> Self {
+        let Ok(text) = std::fs::read_to_string(Self::path()) else {
+            return Self::default();
+        };
+        match toml::from_str::<TuiPrefs>(&text) {
+            Ok(mut p) => {
+                p.snap();
+                p
+            }
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&self) -> KestrelResult<()> {
+        let path = Self::path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| crate::error::KestrelError::Runtime(format!("tui prefs: {e}")))?;
+        }
+        let body = format!(
+            "# kestrel TUI preferences (managed: `H` in the TUI cycles hw_interval_ms)\n[tui]\nhw_interval_ms = {}\n",
+            self.hw_interval_ms
+        );
+        std::fs::write(&path, body)
+            .map_err(|e| crate::error::KestrelError::Runtime(format!("tui prefs: {e}")))?;
+        Ok(())
+    }
+
+    /// Cycle to the next allowed hardware interval step.
+    pub fn cycle_hw_interval(&mut self) {
+        let cur = self.hw_interval_ms;
+        let next = HW_INTERVAL_STEPS
+            .iter()
+            .find(|s| **s > cur)
+            .copied()
+            .unwrap_or(HW_INTERVAL_STEPS[0]);
+        self.hw_interval_ms = next;
+    }
+
+    /// Snap stored values onto the allowed enum.
+    fn snap(&mut self) {
+        if !HW_INTERVAL_STEPS.contains(&self.hw_interval_ms) {
+            let best = HW_INTERVAL_STEPS
+                .iter()
+                .copied()
+                .min_by_key(|s| s.abs_diff(self.hw_interval_ms))
+                .unwrap_or(1000);
+            self.hw_interval_ms = best;
+        }
     }
 }
 

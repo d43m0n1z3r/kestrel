@@ -938,6 +938,48 @@ fn draw_details_pane(
         frame.render_widget(Paragraph::new(lines), inner);
     };
 
+    // Hub · For You: the selected suggestion's card.
+    if view.focus == Focus::Tabs && view.tab == 5 && view.hub_mode == super::HubMode::Suggest {
+        let Some(report) = &view.hub_suggest else {
+            placeholder("evaluation pending…");
+            return;
+        };
+        let Some(s) = report.items.get(view.sug_selected) else {
+            placeholder("focus the For-You list with j/k");
+            return;
+        };
+        let kv = |k: &str, v: String| {
+            Line::from(vec![
+                Span::styled(format!(" {:<11}", k), Style::new().fg(theme.dim)),
+                Span::raw(v),
+            ])
+        };
+        let speed = match s.gpu_tok_s {
+            Some(g) => format!("~{:.0} t/s GPU · ~{:.1} t/s CPU (est)", g, s.cpu_tok_s),
+            None => format!("~{:.1} t/s CPU (est)", s.cpu_tok_s),
+        };
+        let lines = vec![
+            kv("model", s.model.clone()),
+            kv("provider", "ollama registry".to_string()),
+            kv("params", format!("{:.1}B (est)", s.params_est_b)),
+            kv("size", crate::ui::format::fmt_bytes(s.size_bytes)),
+            kv("est tok/s", speed),
+            kv("est %vram", format!("{:.0}% of your GPU", s.vram_pct)),
+            kv("fit", s.fit.label().to_string()),
+            kv("score", format!("{:.0} / 100", s.score)),
+            Line::from(""),
+            Line::from(Span::styled(
+                " P pull (modal confirm) · j/k browse suggestions",
+                Style::new().fg(theme.dim),
+            )),
+        ];
+        frame.render_widget(
+            Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }),
+            inner,
+        );
+        return;
+    }
+
     // Hub tab → remote model details with tag variants. Rendered in two
     // fixed areas so the tag lines have exact row positions (mouse clicks).
     if view.focus == Focus::Tabs && view.tab == 5 {
@@ -954,10 +996,7 @@ fn draw_details_pane(
         };
         let mut info: Vec<Line<'static>> = Vec::new();
         info.push(kv("model", entry.name.clone()));
-        if !entry.desc.is_empty() {
-            info.push(kv("about", entry.desc.clone()));
-        }
-        info.push(kv("source", "ollama.com registry".to_string()));
+        info.push(kv("provider", "ollama registry".to_string()));
         let info_h = info.len() as u16 + 1; // + blank separator
         let [info_z, tags_z, hint_z] = Layout::vertical([
             Constraint::Length(info_h),
@@ -967,19 +1006,34 @@ fn draw_details_pane(
         .areas::<3>(inner);
         frame.render_widget(Paragraph::new(info), info_z);
 
-        match &view.hub_tags {
-            Some((n, tags)) if n == &entry.name => {
+        match &view.hub_page {
+            Some((n, page)) if n == &entry.name => {
+                // Tag list (compact) + full card for the SELECTED tag.
+                let sel = page.tags.get(view.hub_tag_selected);
                 let mut tag_lines: Vec<Line<'static>> = Vec::new();
                 tag_lines.push(Line::from(Span::styled(
                     format!(
                         " tags ({} · {}) — ← list, j/k select",
-                        tags.len(),
+                        page.tags.len(),
                         if view.hub_side == super::HubSide::Tags { "focused" } else { "→ focus" }
                     ),
                     Style::new().fg(theme.dim),
                 )));
-                let start = view.hub_tag_selected.saturating_sub(8);
-                for (i, tag) in tags.iter().enumerate().skip(start).take(tags_z.height.saturating_sub(1) as usize) {
+                // Reserve room for the card below: show at most 4 tag rows
+                // while a tag's details are displayed.
+                let mut reserved = 1u16;
+                if view.hub_side == super::HubSide::Tags && sel.is_some() {
+                    reserved = 8;
+                }
+                let visible_tags = (tags_z.height.saturating_sub(reserved) as usize).max(1);
+                let start = view.hub_tag_selected.saturating_sub(visible_tags - 1);
+                for (i, tag) in page
+                    .tags
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .take(visible_tags)
+                {
                     let style = if i == view.hub_tag_selected {
                         Style::new().fg(theme.ok).bold()
                     } else {
@@ -987,20 +1041,43 @@ fn draw_details_pane(
                     };
                     tag_lines.push(Line::from(Span::styled(
                         format!(
-                            "  {} {}:{}",
+                            "  {} {}:{}  {}",
                             if i == view.hub_tag_selected { "▸" } else { " " },
                             entry.name,
-                            tag
+                            tag.tag,
+                            crate::ui::format::fmt_bytes(tag.size_bytes),
                         ),
                         style,
                     )));
                 }
                 frame.render_widget(Paragraph::new(tag_lines), tags_z);
                 // Exact hit-test geometry for tag lines (click/wheel targets).
-                let visible = tags_z.height.saturating_sub(1) as u16;
                 set_geometry(|g| {
-                    g.hub_tags = Some((tags_z.x, tags_z.y + 1, visible));
+                    g.hub_tags = Some((tags_z.x, tags_z.y + 1, visible_tags as u16));
                 });
+
+                // Card for the selected tag: description, params (est),
+                // sizes, (est) tok/s, %VRAM, caps, ctx max + suggestion,
+                // sub-agents. Anchored right after the rendered tag lines.
+                if view.hub_side == super::HubSide::Tags {
+                    if let Some(tag) = sel {
+                        let rendered = page
+                            .tags
+                            .len()
+                            .min(visible_tags) as u16;
+                        let card_y = tags_z.y + rendered + 1;
+                        let card_h = hint_z.y.saturating_sub(card_y);
+                        if card_h > 0 {
+                            let card = Rect {
+                                x: tags_z.x,
+                                y: card_y,
+                                width: tags_z.width,
+                                height: card_h,
+                            };
+                            draw_hub_tag_card(frame, card, theme, entry, tag, &page.caps, snap);
+                        }
+                    }
+                }
             }
             _ => {
                 frame.render_widget(
@@ -1190,20 +1267,137 @@ fn draw_tabs_zone(
         2 => draw_slots_tab(frame, inner, snap, theme),
         3 => draw_gpus_tab(frame, inner, snap, theme, view),
         4 => draw_logs_tab(frame, inner, snap, theme),
-        _ => draw_hub_tab(frame, inner, theme, view),
+        _ => draw_hub_tab(frame, inner, snap, theme, view),
     }
 }
 
 /// Tab [6] Hub: searchable directory of models pullable from the connected
 /// ollama registry. Live scrape with an offline curated fallback.
-fn draw_hub_tab(
+/// Card shown under the tag list for the SELECTED tag (Hub → tags side):
+/// description, params (est), sizes, (est) tok/s, %VRAM, caps, ctx max and
+/// a context suggestion based on this machine's GPU/RAM, and sub-agents.
+fn draw_hub_tag_card(
     frame: &mut ratatui::Frame,
     area: Rect,
     theme: &Theme,
+    entry: &crate::ops::hub::HubEntry,
+    tag: &crate::ops::hub::TagInfo,
+    page_caps: &[String],
+    snap: &Snapshot,
+) {
+    // Synthetic asset: the remote tag's size + page context feed the same
+    // fit/speed calculators the local inventory uses.
+    let params_est_b = tag.size_bytes as f64 / 6.0e8; // ~Q4 bytes/param
+    let asset = crate::model::ModelAsset {
+        canonical_id: format!("{}:{}", entry.name, tag.tag),
+        display_name: format!("{}:{}", entry.name, tag.tag),
+        provider_refs: vec![],
+        storage_paths: vec![],
+        family: None,
+        architecture: None,
+        param_count_b: Some(params_est_b),
+        format: crate::model::ModelFormat::Gguf,
+        quantization: None,
+        apparent_bytes: tag.size_bytes,
+        unique_bytes: tag.size_bytes,
+        content_hash: None,
+        dedupe_group_id: None,
+        context_max: tag.ctx,
+        modalities: vec![],
+        capabilities: vec![],
+        companion_files: vec![],
+        license: None,
+        integrity_status: crate::model::IntegrityStatus::Ok,
+        last_modified: None,
+        last_used_at: None,
+    };
+    let gpu = snap.host.gpus.first();
+    let speed = crate::hw::fit::estimate_speed(&asset, gpu);
+    let vram_total: u64 = snap.host.gpus.iter().map(|g| g.vram_total_bytes).sum();
+    let vram_pct = if vram_total > 0 {
+        tag.size_bytes as f64 / vram_total as f64 * 100.0
+    } else {
+        100.0
+    };
+
+    // Context suggestion: how much ctx fits on the GPU next to these weights
+    // (f16 KV, single slot), capped by the page's native context.
+    let layers = crate::hw::fit::estimate_layers(Some(params_est_b));
+    let kv_per_token = 2.0 * 8.0 * 128.0 * layers as f64 * 2.0; // K+V · heads · dim · f16
+    let vram_free = vram_total.saturating_sub(tag.size_bytes + 600 * 1024 * 1024);
+    let ctx_gpu = if kv_per_token > 0.0 {
+        (vram_free as f64 / kv_per_token) as u64
+    } else {
+        0
+    };
+    let ctx_suggest = tag.ctx.map(|native| ctx_gpu.min(native)).unwrap_or(ctx_gpu);
+
+    let mut caps_v: Vec<String> = page_caps.to_vec();
+    if tag.modalities.contains("Image") && !caps_v.iter().any(|c| c == "vision") {
+        caps_v.push("vision".to_string());
+    }
+    if tag.modalities.contains("Audio") && !caps_v.iter().any(|c| c == "audio") {
+        caps_v.push("audio".to_string());
+    }
+    let caps = if caps_v.is_empty() { "-".to_string() } else { caps_v.join(" · ") };
+    let kv = |k: &str, v: String| {
+        Line::from(vec![
+            Span::styled(format!(" {:<11}", k), Style::new().fg(theme.dim)),
+            Span::raw(v),
+        ])
+    };
+    let speed_str = match speed.gpu_tok_s {
+        Some(g) => format!("~{:.0} t/s GPU · ~{:.1} t/s CPU (est)", g, speed.cpu_tok_s),
+        None => format!("~{:.1} t/s CPU (est)", speed.cpu_tok_s),
+    };
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        format!(" ── {}:{}", entry.name, tag.tag),
+        Style::new().fg(theme.label).bold(),
+    )));
+    if !entry.desc.is_empty() {
+        lines.push(kv("about", entry.desc.chars().take(60).collect::<String>()));
+    }
+    lines.push(kv("params", format!("{:.1}B (est)", params_est_b)));
+    lines.push(kv("size", crate::ui::format::fmt_bytes(tag.size_bytes)));
+    lines.push(kv("est tok/s", speed_str));
+    lines.push(kv(
+        "est %vram",
+        format!("{:.0}% of {} GPU", vram_pct, fmt_gb(vram_total)),
+    ));
+    lines.push(kv("caps", caps));
+    lines.push(kv(
+        "ctx max",
+        tag.ctx.map(fmt_ctx).unwrap_or_else(|| "?".into()),
+    ));
+    lines.push(kv(
+        "ctx suggest",
+        if ctx_suggest > 0 {
+            format!("~{} fits your GPU", fmt_ctx(ctx_suggest))
+        } else {
+            "weights exceed VRAM".into()
+        },
+    ));
+    lines.push(kv("sub-agents", "server `-np` slots · ctx shared".into()));
+    frame.render_widget(
+        Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }),
+        area,
+    );
+}
+
+fn draw_hub_tab(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    snap: &Snapshot,
+    theme: &Theme,
     view: &super::ViewState,
 ) {
-    let entries = display_hub(view);
-    let status = if view.hub_loading {
+    let title = if view.hub_mode == super::HubMode::Suggest {
+        " Hub · [b]rowse · [f]or you ◄ · e re-evaluate ".to_string()
+    } else {
+        " Hub · [b]rowse ◄ · [f]or you ".to_string()
+    };
+    let status = if view.hub_loading || view.hub_suggest_loading {
         " · fetching…"
     } else {
         match &view.hub_models {
@@ -1214,13 +1408,143 @@ fn draw_hub_tab(
     };
     let block = Block::bordered()
         .border_set(border::ROUNDED)
-        .title(Span::styled(
-            format!(" Hub ({}){status} ", entries.len()),
-            Style::new().fg(theme.label).bold(),
-        ))
+        .title(Span::styled(format!("{title}{status} "), Style::new().fg(theme.label).bold()))
         .border_style(Style::new().fg(theme.border));
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    if inner.height == 0 || inner.width < 12 {
+        return;
+    }
+    if view.hub_mode == super::HubMode::Suggest {
+        draw_hub_suggest_tab(frame, inner, snap, theme, view);        return;
+    }
+    draw_hub_browse_tab(frame, inner, theme, view);
+}
+
+/// Hub · For You: machine-evaluated model suggestions (est tok/s, %VRAM,
+/// score) — computed once and kept; `e` re-evaluates against fresh numbers.
+fn draw_hub_suggest_tab(
+    frame: &mut ratatui::Frame,
+    inner: Rect,
+    _snap: &Snapshot,
+    theme: &Theme,
+    view: &super::ViewState,
+) {
+    let Some(report) = &view.hub_suggest else {
+        let msg = if view.hub_suggest_loading {
+            " evaluating this machine against the registry…"
+        } else {
+            " press f again / wait — evaluation runs once and is saved"
+        };
+        frame.render_widget(Paragraph::new(vec![
+            Line::from(""),
+            Line::from(Span::styled(msg.to_string(), Style::new().fg(theme.dim))),
+        ]), inner);
+        return;
+    };
+    let [sum_z, list_z] = Layout::vertical([Constraint::Length(2), Constraint::Min(0)])
+        .areas::<2>(inner);
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(
+                format!(" machine: {}", report.machine),
+                Style::new().fg(theme.dim),
+            )),
+            Line::from(Span::styled(
+                format!(
+                    " evaluated {} · e re-evaluate",
+                    report.evaluated_at.format("%H:%M:%S UTC")
+                ),
+                Style::new().fg(theme.dim),
+            )),
+        ]),
+        sum_z,
+    );
+    if report.items.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                " no viable models for this machine from the current catalog",
+                Style::new().fg(theme.dim),
+            ))),
+            list_z,
+        );
+        return;
+    }
+    let visible = list_z.height.saturating_sub(1) as usize;
+    let rows = report
+        .items
+        .iter()
+        .skip(view.sug_window)
+        .take(visible)
+        .map(|s| {
+            let fit_color = match s.fit {
+                crate::ops::hub::Fit::Gpu => theme.ok,
+                crate::ops::hub::Fit::Mixed => theme.warn,
+                _ => theme.dim,
+            };
+            Row::new([
+                Cell::from(s.model.clone()).style(Style::new().fg(theme.label)),
+                Cell::from(format!("{:.1}B", s.params_est_b)),
+                Cell::from(crate::ui::format::fmt_bytes(s.size_bytes)),
+                Cell::from(match s.gpu_tok_s {
+                    Some(g) => format!("~{:.0}/{:.0}", g, s.cpu_tok_s),
+                    None => format!("~{:.1} cpu", s.cpu_tok_s),
+                }),
+                Cell::from(format!("{:.0}%", s.vram_pct)),
+                Cell::from(Span::styled(s.fit.label(), Style::new().fg(fit_color))),
+                Cell::from(format!("{:.0}", s.score)),
+            ])
+        });
+    let header = Row::new([
+        Cell::from("MODEL:TAG"),
+        Cell::from("PARAMS"),
+        Cell::from("SIZE"),
+        Cell::from("EST T/S"),
+        Cell::from("%VRAM"),
+        Cell::from("FIT"),
+        Cell::from("SCORE"),
+    ])
+    .style(Style::new().fg(theme.dim).add_modifier(Modifier::BOLD));
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(24),
+            Constraint::Length(8),
+            Constraint::Length(9),
+            Constraint::Length(10),
+            Constraint::Length(7),
+            Constraint::Length(6),
+            Constraint::Length(6),
+        ],
+    )
+    .header(header)
+    .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+    let rel = view.sug_selected.saturating_sub(view.sug_window);
+    let mut state = TableState::default().with_selected(Some(rel));
+    frame.render_stateful_widget(table, list_z, &mut state);
+    set_geometry(|g| {
+        g.hub = Some(pane(list_z, view.sug_window));
+    });
+}
+
+fn draw_hub_browse_tab(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    theme: &Theme,
+    view: &super::ViewState,
+) {
+    let entries = display_hub(view);
+    let _status = if view.hub_loading {
+        " · fetching…"
+    } else {
+        match &view.hub_models {
+            Some(c) if c.live => " · live registry",
+            Some(_) => " · offline (curated list)",
+            None => " · press r to fetch",
+        }
+    };
+    // The outer Hub block already frames this pane; render straight in.
+    let inner = area;
     if inner.height == 0 || inner.width < 12 {
         return;
     }
@@ -1280,19 +1604,14 @@ fn draw_hub_tab(
         .map(|e| {
             Row::new([
                 Cell::from(e.name.clone()).style(Style::new().fg(theme.label)),
-                Cell::from(if e.desc.is_empty() {
-                    "-".to_string()
-                } else {
-                    e.desc.clone()
-                })
-                .style(Style::new().fg(theme.dim)),
+                Cell::from("ollama").style(Style::new().fg(theme.provider_color("ollama"))),
             ])
         });
-    let header = Row::new([Cell::from("MODEL"), Cell::from("DESCRIPTION")])
+    let header = Row::new([Cell::from("MODEL"), Cell::from("PROVIDER")])
         .style(Style::new().fg(theme.dim).add_modifier(Modifier::BOLD));
     let table = Table::new(
         rows,
-        [Constraint::Length(28), Constraint::Min(20)],
+        [Constraint::Length(28), Constraint::Length(16)],
     )
     .header(header)
     .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED));
@@ -1758,11 +2077,16 @@ fn draw_hint(
             key("s", "sort"),
             key("l/u", "load·unload"),
             key("E", "free"),
+            key("H", "hw"),
             key("p", "ping"),
             key("c", "copy"),
             key("r", "refresh"),
             key("q", "quit"),
         ]);
+        push_line(vec![Line::from(Span::styled(
+            format!(" hw refresh: {} ms (H cycles·saves)", view.hw_ms),
+            Style::new().fg(theme.dim),
+        ))]);
     } else {
         let tab = view.tab % TAB_TITLES.len();
         match tab {

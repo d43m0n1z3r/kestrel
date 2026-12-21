@@ -76,7 +76,7 @@ fn f64_to_u64_sat(v: f64) -> u64 {
 }
 
 /// Approximated decoder layer count from parameter count (billions).
-fn estimate_layers(param_count_b: Option<f64>) -> u64 {
+pub fn estimate_layers(param_count_b: Option<f64>) -> u64 {
     match param_count_b {
         Some(b) if b.is_finite() && b > 0.0 => {
             ((b.sqrt() * 8.0).round() as u64).max(4)
