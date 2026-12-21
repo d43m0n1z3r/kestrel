@@ -1270,17 +1270,24 @@ fn draw_hub_tab(
         frame.render_widget(empty, inner);
         return;
     }
-    let rows = entries.iter().map(|e| {
-        Row::new([
-            Cell::from(e.name.clone()).style(Style::new().fg(theme.label)),
-            Cell::from(if e.desc.is_empty() {
-                "-".to_string()
-            } else {
-                e.desc.clone()
-            })
-            .style(Style::new().fg(theme.dim)),
-        ])
-    });
+    // Manual viewport: rows [hub_window .. +visible]; the wheel scrolls this
+    // window (highlight keeps its screen position), j/k move the highlight.
+    let visible = inner.height.saturating_sub(1) as usize; // minus header
+    let rows = entries
+        .iter()
+        .skip(view.hub_window)
+        .take(visible)
+        .map(|e| {
+            Row::new([
+                Cell::from(e.name.clone()).style(Style::new().fg(theme.label)),
+                Cell::from(if e.desc.is_empty() {
+                    "-".to_string()
+                } else {
+                    e.desc.clone()
+                })
+                .style(Style::new().fg(theme.dim)),
+            ])
+        });
     let header = Row::new([Cell::from("MODEL"), Cell::from("DESCRIPTION")])
         .style(Style::new().fg(theme.dim).add_modifier(Modifier::BOLD));
     let table = Table::new(
@@ -1289,10 +1296,10 @@ fn draw_hub_tab(
     )
     .header(header)
     .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED));
-    let mut state = TableState::default().with_selected(Some(view.hub_selected));
+    let rel_selected = view.hub_selected.saturating_sub(view.hub_window);
+    let mut state = TableState::default().with_selected(Some(rel_selected));
     frame.render_stateful_widget(table, inner, &mut state);
-    let offset = state.offset();
-    set_geometry(|g| g.hub = Some(pane(inner, offset)));
+    set_geometry(|g| g.hub = Some(pane(inner, view.hub_window)));
 }
 
 /// Tab [1]: disk-truth inventory, filtered by substring on canonical id /

@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## [0.1.0] — 2026-12-22
 
+### UX round 16 — hub scrolling that behaves like a page
+
+- **Hub wheel-scroll semantics reworked** (the old behavior pinned the
+  highlight at the bottom edge on the way down, then walked it back up
+  through the whole viewport on the way up — jarring in both directions).
+  The Hub list now keeps a manual viewport: **the wheel scrolls the content
+  and the highlight holds its screen position** (like a web page with a
+  sticky cursor), only dragging the highlight when it would fall out of
+  view. `j/k` keep cursor-move semantics with edge-scrolling. Clicks map
+  through the window offset, and search/refetch resets the viewport.
+  Verified: 20 wheel-downs → 5 up (content moves, highlight holds) → 25 up
+  (back at the top, exactly one highlighted row throughout).
+
 ### UX round 15 — hub search box, backspace fix
 
 - **Backspace in text inputs worked on some terminals only** (observed:

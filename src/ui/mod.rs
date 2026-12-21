@@ -79,6 +79,10 @@ pub struct ViewState {
     pub hub_search: String,
     pub hub_searching: bool,
     pub hub_input: String,
+    /// First visible row of the Hub list (manual viewport: the wheel scrolls
+    /// the content and the highlight keeps its screen position; j/k move the
+    /// highlight and scroll only when it hits an edge).
+    pub hub_window: usize,
 }
 
 /// Hub internal focus: ← list, → tags.
@@ -129,6 +133,7 @@ impl ViewState {
             hub_search: String::new(),
             hub_searching: false,
             hub_input: String::new(),
+            hub_window: 0,
         }
     }
 
@@ -519,6 +524,7 @@ async fn event_loop(
                                     let mut v = view.lock().unwrap();
                                     v.hub_models = Some(cat);
                                     v.hub_selected = 0;
+                                    v.hub_window = 0;
                                     v.hub_tags = None;
                                     v.hub_tag_selected = 0;
                                     v.hub_loading = false;
@@ -706,6 +712,7 @@ fn handle_key(
                 view.hub_searching = false;
                 view.hub_search = view.hub_input.clone();
                 view.hub_selected = 0;
+                view.hub_window = 0;
                 view.hub_tags = None;
                 view.hub_tag_selected = 0;
                 view.hub_side = HubSide::List;
@@ -780,7 +787,7 @@ fn handle_key(
     let inventory_focus = view.focus == Focus::Tabs && view.tab <= 1;
     let servers_focus = view.focus == Focus::Tabs && view.tab == 3;
     let hub_focus = view.focus == Focus::Tabs && view.tab == 5;
-    let hub_len = render::display_hub(&view).len();
+    let _hub_len = render::display_hub(&view).len();
 
     match code {
         K::Char('q') | K::Esc => Action::Quit,
@@ -797,7 +804,7 @@ fn handle_key(
                         (view.hub_tag_selected + 1).min(tags.len().saturating_sub(1));
                 }
             } else if hub_focus {
-                view.hub_selected = (view.hub_selected + 1).min(hub_len.saturating_sub(1));
+                hub_move_selection(&mut view, 1);
                 if let Some(action) = hub_maybe_fetch_tags(&view) {
                     return action;
                 }
@@ -817,7 +824,7 @@ fn handle_key(
             } else if hub_focus && view.hub_side == HubSide::Tags {
                 view.hub_tag_selected = view.hub_tag_selected.saturating_sub(1);
             } else if hub_focus {
-                view.hub_selected = view.hub_selected.saturating_sub(1);
+                hub_move_selection(&mut view, -1);
                 if let Some(action) = hub_maybe_fetch_tags(&view) {
                     return action;
                 }
@@ -920,6 +927,7 @@ fn handle_key(
             // Entering the Hub tab triggers the catalog fetch (cached).
             if view.tab == 5 && view.hub_models.is_none() && !view.hub_loading {
                 view.hub_loading = true;
+                view.hub_window = 0;
                 return Action::HubSearch;
             }
             Action::None
@@ -1191,6 +1199,56 @@ fn hub_maybe_fetch_tags(view: &ViewState) -> Option<Action> {
     None
 }
 
+/// Visible row count of the Hub list (1 short on the first frame).
+fn hub_visible_rows() -> usize {
+    render::geometry()
+        .hub
+        .map(|r| r.h.saturating_sub(1) as usize)
+        .filter(|v| *v > 0)
+        .unwrap_or(10)
+}
+
+/// j/k on the Hub list: move the highlight; scroll the window only when the
+/// highlight would leave it.
+fn hub_move_selection(view: &mut ViewState, delta: i64) {
+    let len = render::display_hub(view).len();
+    if len == 0 {
+        return;
+    }
+    let vis = hub_visible_rows().max(1);
+    let new = (view.hub_selected as i64 + delta)
+        .clamp(0, len.saturating_sub(1) as i64) as usize;
+    if new >= view.hub_window + vis {
+        view.hub_window = new + 1 - vis;
+    }
+    if new < view.hub_window {
+        view.hub_window = new;
+    }
+    view.hub_selected = new;
+}
+
+/// Wheel on the Hub list: scroll the CONTENT; the highlight keeps its screen
+/// position (like a web page with a sticky cursor) — it only moves when it
+/// would fall out of view. This kills the old asymmetry where scrolling up
+/// left the indicator pinned at the bottom edge.
+fn hub_scroll(view: &mut ViewState, delta: i64) {
+    let len = render::display_hub(view).len();
+    if len == 0 {
+        return;
+    }
+    let vis = hub_visible_rows().max(1);
+    let max_window = len.saturating_sub(vis);
+    let new_window = (view.hub_window as i64 + delta).clamp(0, max_window as i64) as usize;
+    view.hub_window = new_window;
+    // Drag the highlight only if it fell out of the visible window.
+    if view.hub_selected < view.hub_window {
+        view.hub_selected = view.hub_window;
+    }
+    if view.hub_selected >= view.hub_window + vis {
+        view.hub_selected = view.hub_window + vis - 1;
+    }
+}
+
 /// Mouse handling: left click selects (row/tab), wheel scrolls the list under
 /// the cursor. Modals are keyboard-only — the mouse is swallowed there.
 fn handle_mouse(
@@ -1267,18 +1325,17 @@ fn handle_mouse(
                 view.focus = Focus::Tabs;
                 view.tab = 5;
                 if scroll {
-                    let len = render::display_hub(&view).len();
-                    let new = scrolled_row(r, view.hub_selected, len);
-                    if new != view.hub_selected {
-                        view.hub_selected = new;
-                        return hub_maybe_fetch_tags(&view).unwrap_or(Action::None);
-                    }
-                    return Action::None;
+                    hub_scroll(&mut view, delta);
+                    return hub_maybe_fetch_tags(&view).unwrap_or(Action::None);
                 }
                 if let Some(idx) = clicked_row(r) {
-                    view.hub_selected = idx;
-                    view.hub_side = HubSide::List;
-                    return hub_maybe_fetch_tags(&view).unwrap_or(Action::None);
+                    // geometry offset == hub_window: clicked_row already
+                    // yields the absolute entry index.
+                    if idx < render::display_hub(&view).len() {
+                        view.hub_selected = idx;
+                        view.hub_side = HubSide::List;
+                        return hub_maybe_fetch_tags(&view).unwrap_or(Action::None);
+                    }
                 }
                 return Action::None;
             }
