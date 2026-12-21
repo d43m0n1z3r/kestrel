@@ -651,16 +651,19 @@ fn handle_key(
     use KeyCode as K;
 
     let mut view = view_arc_lock(view);
-    // Modifier chords have no bindings — but two special cases: Ctrl+C quits,
-    // and terminals that send Backspace as Ctrl+H (0x08) make crossterm
-    // report `Backspace` + CONTROL, so the chord must be stripped for it
-    // (otherwise real backspaces die alongside the stray `h` they caused).
+    // Modifier chords have no bindings — three special cases:
+    // - Ctrl+C quits.
+    // - Terminals that send Backspace as 0x08 make crossterm parse it as
+    //   `Char('h')` + CONTROL (crossterm has no 0x08→Backspace mapping) —
+    //   map Ctrl+H back to Backspace (its historical byte value).
+    // - Real Backspace with stray chords (Alt+Backspace) still deletes.
     let code = if key
         .modifiers
         .intersects(Mods::CONTROL | Mods::ALT | Mods::SUPER)
     {
         match (key.modifiers, key.code) {
             (Mods::CONTROL, K::Char('c')) => return Action::Quit,
+            (Mods::CONTROL, K::Char('h')) => K::Backspace,
             (_, K::Backspace) => K::Backspace,
             _ => return Action::None,
         }
@@ -1198,8 +1201,16 @@ fn handle_mouse(
     kind: MouseEventKind,
 ) -> Action {
     let mut view = view_arc_lock(view);
-    if view.confirm.is_some() || view.password.is_some() || view.filtering {
-        return Action::None;
+    if view.confirm.is_some() || view.password.is_some() {
+        return Action::None; // modals are keyboard-only
+    }
+    // A click dismisses the / filter or the hub search box, then the click
+    // itself is processed normally (select the row you clicked, etc.).
+    if matches!(kind, MouseEventKind::Down(MouseButton::Left))
+        && (view.filtering || view.hub_searching)
+    {
+        view.filtering = false;
+        view.hub_searching = false;
     }
     let geo = render::geometry();
     let scroll = matches!(kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown);

@@ -8,13 +8,17 @@ All notable changes to this project will be documented in this file.
 
 - **Backspace in text inputs worked on some terminals only** (observed:
   fine in VS Code, dead in the user's standalone terminal unless Ctrl was
-  held). Three Backspace flavors now all work in the `/` filter, Hub `\`
-  search and the sudo password box: plain `0x7f`, `0x08` (arrives as
-  Backspace+CONTROL — the earlier `h`-typing bug), and `CSI 3~` (the Delete
-  sequence — terminals with "backspace sends delete" configured; crossterm
-  reports it as `Delete`, now treated as backspace inside single-line
-  inputs). Verified live by injecting the Delete sequence: `abc`+Del →
-  `ab` in both inputs.
+  held). Root cause chain, fully mapped: terminals sending Backspace as
+  `0x08` make crossterm parse it as `Char('h')` + CONTROL (there is no
+  0x08→Backspace mapping), so the chord guard ignored it — while the same
+  terminal sends `0x7f` for Ctrl+Backspace, which is why THAT worked. The
+  chord guard now maps Ctrl+H back to Backspace (its historical byte
+  value), keeps real Backspace with stray chords working, and treats the
+  Delete sequence (`CSI 3~`) as backspace inside single-line inputs.
+  Verified by injecting all three byte flavors: `0x7f`, `0x08`, `CSI 3~`.
+- **Clicking while in the `/` filter or Hub `\` search box now dismisses
+  the input and applies the click** (select the row you clicked) instead of
+  forcing an Esc first.
 - **`KESTREL_KEY_DEBUG=1 kestrel top`** appends every key event to
   `~/.local/state/kestrel/keys.log` — the diagnostic path if a terminal
   ever sends yet another encoding.
