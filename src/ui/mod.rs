@@ -23,8 +23,7 @@ pub mod render;
 pub mod theme;
 pub mod widgets;
 
-use crate::error::KestrelResult;
-use crate::model::Snapshot;
+use crate::error::KestrelResult;use crate::model::Snapshot;
 use chrono::{DateTime, Utc};
 use ratatui::crossterm::event::{KeyCode, KeyEventKind};
 use render::Focus;
@@ -53,6 +52,26 @@ pub struct ViewState {
     pub last_unloaded: Option<String>,
     /// Modal confirmation awaiting y/n — set by `l`/`u`/`D`/`P`/`E`.
     pub confirm: Option<Confirm>,
+    /// Selected row in the [4] Servers table.
+    pub srv_selected: usize,
+    /// Pending sudo password entry (typed by the user, masked, never logged).
+    pub password: Option<PasswordCtx>,
+    /// Hub tab ([6]): fetched catalog + selection + tag state.
+    pub hub_models: Option<crate::ops::hub::HubCatalog>,
+    pub hub_selected: usize,
+    pub hub_loading: bool,
+    pub hub_tags: Option<(String, Vec<String>)>,
+    pub hub_tag_selected: usize,
+}
+
+/// A sudo prompt: what to run once the password is submitted.
+#[derive(Debug, Clone)]
+pub struct PasswordCtx {
+    pub prompt: String,
+    pub buffer: String,
+    pub provider: String,
+    pub unit: String,
+    pub verb: String,
 }
 
 impl ViewState {
@@ -74,6 +93,13 @@ impl ViewState {
             flash: None,
             last_unloaded: None,
             confirm: None,
+            srv_selected: 0,
+            password: None,
+            hub_models: None,
+            hub_selected: 0,
+            hub_loading: false,
+            hub_tags: None,
+            hub_tag_selected: 0,
         }
     }
 
@@ -104,6 +130,20 @@ pub enum Action {
     Delete(String),
     /// Pull/update an ollama tag (background, flash progress).
     Pull(String),
+    /// systemd service action on a provider unit (verb: start/stop/restart).
+    Service { provider: String, verb: String },
+    /// Same, with the user-typed sudo password.
+    ServiceSudo {
+        provider: String,
+        verb: String,
+        password: String,
+    },
+    /// Hub: (re)search the directory with the current filter.
+    HubSearch,
+    /// Hub: fetch tag variants for one model name.
+    HubTags(String),
+    /// Hub: pull a remote model (`name` or `name:tag`) via the ollama API.
+    HubPull(String),
 }
 
 /// A modal confirmation: the action to run on `y` and what to tell the user.
@@ -346,6 +386,147 @@ async fn event_loop(
                             refresh.notify_one();
                         });
                     }
+                    Action::Service { provider, verb } => {
+                        let view = view.clone();
+                        let refresh = refresh.clone();
+                        tokio::task::spawn_blocking(move || {
+                            if provider == "llama_cpp" {
+                                // Unprivileged: SIGTERM the spawned servers.
+                                match crate::ops::service::stop_llama_cpp_servers() {
+                                    Ok(n) => view.lock().unwrap().flash_ok(format!(
+                                        "stopped {n} llama.cpp server(s)"
+                                    )),
+                                    Err(e) => {
+                                        view.lock().unwrap().flash_err(format!("service: {e}"))
+                                    }
+                                }
+                                refresh.notify_one();
+                                return;
+                            }
+                            let Some(unit) = crate::ops::service::unit_for(&provider) else {
+                                view.lock().unwrap().flash_err(format!(
+                                    "no known service unit for `{provider}`"
+                                ));
+                                return;
+                            };
+                            // Try unprivileged first; on failure ask for a
+                            // sudo password (modal) and retry there.
+                            match crate::ops::service::perform(unit, &verb, None) {
+                                Ok(msg) => view.lock().unwrap().flash_ok(msg),
+                                Err(_) => {
+                                    let mut v = view.lock().unwrap();
+                                    v.password = Some(crate::ui::PasswordCtx {
+                                        prompt: format!(
+                                            "sudo password for `systemctl {verb} {unit}`:"
+                                        ),
+                                        buffer: String::new(),
+                                        provider,
+                                        unit: unit.to_string(),
+                                        verb,
+                                    });
+                                }
+                            }
+                            refresh.notify_one();
+                        });
+                    }
+                    Action::ServiceSudo {
+                        provider,
+                        verb,
+                        password,
+                    } => {
+                        let view = view.clone();
+                        let refresh = refresh.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let Some(unit) = crate::ops::service::unit_for(&provider) else {
+                                return;
+                            };
+                            match crate::ops::service::perform(unit, &verb, Some(&password)) {
+                                Ok(msg) => view.lock().unwrap().flash_ok(msg),
+                                Err(e) => view.lock().unwrap().flash_err(format!("service: {e}")),
+                            }
+                            refresh.notify_one();
+                        });
+                    }
+                    Action::HubSearch => {
+                        let view = view.clone();
+                        tokio::spawn(async move {
+                            let filter = {
+                                let v = view.lock().unwrap();
+                                v.filter.clone()
+                            };
+                            match crate::ops::hub::search_cached(&filter).await {
+                                Ok(cat) => {
+                                    let mut v = view.lock().unwrap();
+                                    v.hub_models = Some(cat);
+                                    v.hub_selected = 0;
+                                    v.hub_tags = None;
+                                    v.hub_tag_selected = 0;
+                                    v.hub_loading = false;
+                                }
+                                Err(e) => {
+                                    let mut v = view.lock().unwrap();
+                                    v.hub_loading = false;
+                                    v.flash_err(format!("hub: {e}"));
+                                }
+                            }
+                        });
+                    }
+                    Action::HubTags(name) => {
+                        let view = view.clone();
+                        tokio::spawn(async move {
+                            match crate::ops::hub::tags(&name).await {
+                                Ok(tags) => {
+                                    let mut v = view.lock().unwrap();
+                                    v.hub_tags = Some((name.clone(), tags));
+                                    v.hub_tag_selected = 0;
+                                    v.hub_loading = false;
+                                }
+                                Err(e) => {
+                                    let mut v = view.lock().unwrap();
+                                    v.hub_loading = false;
+                                    v.flash_err(format!("hub: {e}"));
+                                }
+                            }
+                        });
+                    }
+                    Action::HubPull(target) => {
+                        let view = view.clone();
+                        let refresh = refresh.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let cfg = crate::config::Config::load();
+                            let rt = match tokio::runtime::Runtime::new() {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    view.lock().unwrap().flash_err(format!("pull: {e}"));
+                                    return;
+                                }
+                            };
+                            let reporter_view = view.clone();
+                            let target_for_progress = target.clone();
+                            let report = move |line: String| {
+                                reporter_view
+                                    .lock()
+                                    .unwrap()
+                                    .flash_ok(format!("pull `{target_for_progress}`: {line}"));
+                            };
+                            match rt.block_on(crate::ops::lifecycle::pull_ollama_progress(
+                                &cfg, &target, &report,
+                            )) {
+                                Ok(total) => {
+                                    crate::ops::logs::log_event(
+                                        "pull",
+                                        &format!("hub `{target}` ({total} bytes)"),
+                                    );
+                                    view.lock().unwrap().flash_ok(format!(
+                                        "pulled `{target}` ({})",
+                                        crate::ops::storage::human_bytes(total)
+                                    ));
+                                }
+                                Err(e) => view.lock().unwrap().flash_err(format!("pull: {e}")),
+                            }
+                            refresh.notify_one();
+                        });
+                    }
                     Action::Free => {
                         let view = view.clone();
                         let refresh = refresh.clone();
@@ -405,6 +586,36 @@ fn handle_key(view: &Shared<ViewState>, data: &Shared<Option<Snapshot>>, code: K
     use KeyCode as K;
 
     let mut view = view_arc_lock(view);
+    // Password prompt swallows everything but typing/backspace/submit/cancel.
+    if view.password.is_some() {
+        return match code {
+            K::Char(c) => {
+                if let Some(p) = view.password.as_mut() {
+                    p.buffer.push(c);
+                }
+                Action::None
+            }
+            K::Backspace => {
+                if let Some(p) = view.password.as_mut() {
+                    p.buffer.pop();
+                }
+                Action::None
+            }
+            K::Enter => match view.password.take() {
+                Some(p) => Action::ServiceSudo {
+                    provider: p.provider,
+                    verb: p.verb,
+                    password: p.buffer,
+                },
+                None => Action::None,
+            },
+            K::Esc => {
+                view.password = None;
+                Action::None
+            }
+            _ => Action::None,
+        };
+    }
     // A pending confirmation swallows every key except its answers — even
     // `q` (an accidental quit behind a modal would lose the TUI) and `/`.
     if view.confirm.is_some() {
@@ -453,23 +664,73 @@ fn handle_key(view: &Shared<ViewState>, data: &Shared<Option<Snapshot>>, code: K
     // on the storage tab, j/k/arrows moved the hidden models selection
     // instead, so the highlighted row never moved).
     let inventory_focus = view.focus == Focus::Tabs && view.tab <= 1;
+    let servers_focus = view.focus == Focus::Tabs && view.tab == 3;
+    let hub_focus = view.focus == Focus::Tabs && view.tab == 5;
+    let hub_len = render::display_hub(&view).len();
+
+    /// Name of the currently selected Hub entry ("" when none).
+    fn hub_selected_name(view: &ViewState, _hub_len: usize) -> Option<String> {
+        render::display_hub(view)
+            .get(view.hub_selected)
+            .map(|e| e.name.clone())
+    }
 
     match code {
         K::Char('q') | K::Esc => Action::Quit,
         K::Char('j') | K::Down => {
             if inventory_focus {
                 view.inv_selected += 1;
+            } else if servers_focus {
+                view.srv_selected += 1;
+                let n = snap.map(|s| s.providers.len()).unwrap_or(0);
+                view.srv_selected = view.srv_selected.min(n.saturating_sub(1));
+            } else if hub_focus {
+                view.hub_selected = (view.hub_selected + 1).min(hub_len.saturating_sub(1));
+                // Invalidate stale tags when the selection changes models.
+                let name = hub_selected_name(&view, hub_len);
+                if let Some(name) = name {
+                    if view.hub_tags.as_ref().map(|(n, _)| n != &name).unwrap_or(false) {
+                        view.hub_tags = None;
+                        view.hub_tag_selected = 0;
+                        return Action::HubTags(name);
+                    }
+                }
             } else {
                 view.selected += 1;
             }
-            clamp_selection(&mut view, list.len(), inventory.len(), inventory_focus);
+            if !servers_focus {
+                clamp_selection(&mut view, list.len(), inventory.len(), inventory_focus);
+            }
             Action::None
         }
         K::Char('k') | K::Up => {
             if inventory_focus {
                 view.inv_selected = view.inv_selected.saturating_sub(1);
+            } else if servers_focus {
+                view.srv_selected = view.srv_selected.saturating_sub(1);
+            } else if hub_focus {
+                view.hub_selected = view.hub_selected.saturating_sub(1);
+                let name = hub_selected_name(&view, hub_len);
+                if let Some(name) = name {
+                    if view.hub_tags.as_ref().map(|(n, _)| n != &name).unwrap_or(false) {
+                        view.hub_tags = None;
+                        view.hub_tag_selected = 0;
+                        return Action::HubTags(name);
+                    }
+                }
             } else {
                 view.selected = view.selected.saturating_sub(1);
+            }
+            Action::None
+        }
+        K::Char('[') if hub_focus => {
+            view.hub_tag_selected = view.hub_tag_selected.saturating_sub(1);
+            Action::None
+        }
+        K::Char(']') if hub_focus => {
+            if let Some((_, tags)) = &view.hub_tags {
+                view.hub_tag_selected =
+                    (view.hub_tag_selected + 1).min(tags.len().saturating_sub(1));
             }
             Action::None
         }
@@ -501,11 +762,19 @@ fn handle_key(view: &Shared<ViewState>, data: &Shared<Option<Snapshot>>, code: K
             };
             Action::None
         }
+        K::Enter if hub_focus => {
+            let Some(name) = hub_selected_name(&view, hub_len) else {
+                view.flash_err("hub: nothing selected");
+                return Action::None;
+            };
+            view.hub_loading = true;
+            Action::HubTags(name)
+        }
         K::Char('/') => {
             view.filtering = true;
             Action::None
         }
-        K::Char('s') => {
+        K::Char('s') if !servers_focus => {
             view.sort = match view.sort {
                 render::SortKey::Name => render::SortKey::Vram,
                 render::SortKey::Vram => render::SortKey::Tps,
@@ -514,12 +783,24 @@ fn handle_key(view: &Shared<ViewState>, data: &Shared<Option<Snapshot>>, code: K
             view.selected = 0;
             Action::None
         }
-        K::Char(c @ '1'..='5') => {
+        K::Char(c @ '1'..='6') => {
             view.tab = (c as u8 - b'1') as usize;
             view.focus = Focus::Tabs;
+            // Entering the Hub tab triggers the catalog fetch (cached).
+            if view.tab == 5 && view.hub_models.is_none() && !view.hub_loading {
+                view.hub_loading = true;
+                return Action::HubSearch;
+            }
             Action::None
         }
-        K::Char('r') => Action::Refresh,
+        K::Char('r') => {
+            if hub_focus {
+                view.hub_loading = true;
+                Action::HubSearch
+            } else {
+                Action::Refresh
+            }
+        }
         K::Char('c') => {
             if let Some(inst) = list.get(view.selected) {
                 let id = ollama_tag(inst).unwrap_or_else(|| inst.instance_id.clone());
@@ -607,6 +888,49 @@ fn handle_key(view: &Shared<ViewState>, data: &Shared<Option<Snapshot>>, code: K
             );
             Action::None
         }
+        // [4] Servers management: s start · x stop · R restart. Scoped to the
+        // Servers tab so the global `s` (sort) keeps working elsewhere.
+        K::Char('s') | K::Char('x') | K::Char('R') if servers_focus => {
+            let Some(provider) = snap.and_then(|s| s.providers.get(view.srv_selected)) else {
+                view.flash_err("service: no provider row selected");
+                return Action::None;
+            };
+            let pid_str = provider.id.clone();
+            let verb = match code {
+                K::Char('s') => "start",
+                K::Char('x') => "stop",
+                _ => "restart",
+            };
+            match crate::ops::service::unit_for(&provider.id) {
+                Some(unit) => {
+                    view.ask(
+                        Action::Service {
+                            provider: pid_str,
+                            verb: verb.into(),
+                        },
+                        format!("{verb} {unit} service?"),
+                        verb == "stop" || verb == "restart",
+                    );
+                    Action::None
+                }
+                None if provider.id == "llama_cpp" && verb == "stop" => {
+                    Action::Service {
+                        provider: pid_str,
+                        verb: verb.into(),
+                    }
+                }
+                None if provider.id == "llama_cpp" => {
+                    view.flash_err(
+                        "llama.cpp has no service — start it by loading a model ([1], `l`)",
+                    );
+                    Action::None
+                }
+                None => {
+                    view.flash_err(format!("no known service unit for `{}`", provider.id));
+                    Action::None
+                }
+            }
+        }
         // `D` delete — modal confirmation (irreversible).
         K::Char('D') => {
             let Some(target) = inventory_focus
@@ -630,6 +954,26 @@ fn handle_key(view: &Shared<ViewState>, data: &Shared<Option<Snapshot>>, code: K
             Action::None
         }
         // `P` pull/update — ollama tags only (GGUF files are already on disk).
+        K::Char('P') if hub_focus => {
+            let Some(name) = hub_selected_name(&view, hub_len) else {
+                view.flash_err("hub: nothing selected");
+                return Action::None;
+            };
+            let target = match &view.hub_tags {
+                Some((n, tags))
+                    if n == &name && tags.get(view.hub_tag_selected).is_some() =>
+                {
+                    format!("{name}:{}", tags[view.hub_tag_selected])
+                }
+                _ => name,
+            };
+            view.ask(
+                Action::HubPull(target.clone()),
+                format!("Pull `{target}` from the ollama registry?"),
+                false,
+            );
+            Action::None
+        }
         K::Char('P') => {
             let Some(asset) = inventory_focus
                 .then(|| inventory.get(view.inv_selected))

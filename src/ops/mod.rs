@@ -1,8 +1,10 @@
 //! Operational layers (phase-2 swarm target).
 pub mod bench;
 pub mod doctor;
+pub mod hub;
 pub mod lifecycle;
 pub mod logs;
+pub mod service;
 pub mod snippet;
 pub mod storage;
 

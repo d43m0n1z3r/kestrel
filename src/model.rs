@@ -319,6 +319,19 @@ pub struct HostInfo {
     /// CPU model name, e.g. `AMD Ryzen 9 7945HX` — empty when undetectable.
     #[serde(default)]
     pub cpu_model: String,
+    /// Pretty OS name (`Fedora Linux 43`), hostname, kernel release.
+    #[serde(default)]
+    pub os_name: String,
+    #[serde(default)]
+    pub hostname: String,
+    #[serde(default)]
+    pub kernel: String,
+    /// Root filesystem usage (cached ~10 s — the statvfs sweep is the slow
+    /// path on FUSE/NTFS mounts and must not ride the 1 s TUI tick).
+    #[serde(default)]
+    pub disk_used_bytes: u64,
+    #[serde(default)]
+    pub disk_total_bytes: u64,
 }
 
 // ---------------------------------------------------------------------------

@@ -4,6 +4,30 @@ All notable changes to this project will be documented in this file.
 
 ## [0.1.0] — 2026-12-21
 
+### UX round 13 — hardware detail, service control, Hub
+
+- **Hardware section grows up**: new `DISK · /` gauge box beside MEM (GPU ·
+  CPU · MEM · DISK), and the [4] Hardware table gains OS (pretty name),
+  HOST (hostname + kernel) and DISK rows. Root-disk numbers are cached 10 s
+  so the FUSE/NTFS statvfs sweep never rides the 1 s TUI tick.
+- **Servers are manageable in [4]**: the Servers table is selectable (j/k)
+  with `s` start · `x` stop · `R` restart, each behind the confirm modal.
+  ollama maps to its systemd unit; kestrel-spawned llama.cpp servers stop by
+  SIGTERM (same user, no sudo; start stays "load a model from [1]"); units
+  unknown to kestrel say so honestly. When systemd denies the unprivileged
+  call, a **sudo password modal** opens (masked `●` input, piped to
+  `sudo -S` stdin — never in argv, logs, or flashes; redacted from errors).
+  Notably: on this machine polkit's allow_active lets systemctl run without
+  a password, so the modal stays dormant here.
+- **Hub tab [6]** answers "pull models I don't have": a live searchable
+  directory of the ollama registry (`ollama.com/search` scrape, 10-min
+  cache, offline curated fallback). j/k browse, `/` search, Enter fetches
+  the model's tag variants (live), `[`/`]` pick a tag, `P` pulls it through
+  the standard ollama API with the usual confirm modal + progress flash.
+  `D` remains local-only by design. Verified live: catalog fetched (200
+  models), gemma3 filter, llama3.1 tags (latest/8b/70b/405b), pull modal.
+  (Deleted? still local-only — correct, you can't remove what isn't there.)
+
 ### UX round 12 — aggressive wordmark
 
 - **ANSI-Shadow block banner** replaces the thin smshadow header: heavy

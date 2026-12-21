@@ -29,12 +29,13 @@ pub enum Focus {
 }
 
 /// Zone-3 tab titles — `SPEC.md` §6.B mock.
-pub const TAB_TITLES: [&str; 5] = [
+pub const TAB_TITLES: [&str; 6] = [
     "Inventory",
     "Storage & Dupes",
     "Slots",
     "GPUs & PIDs",
     "Logs",
+    "Hub",
 ];
 
 /// Active-table sort key — cycles with `s`.
@@ -91,6 +92,23 @@ pub fn display_inventory(snap: &Snapshot, view: &super::ViewState) -> Vec<ModelA
             f.is_empty()
                 || m.canonical_id.to_lowercase().contains(&f)
                 || m.display_name.to_lowercase().contains(&f)
+        })
+        .cloned()
+        .collect()
+}
+
+/// The Hub tab's filtered catalog, shared by renderer + key dispatcher.
+pub fn display_hub(view: &super::ViewState) -> Vec<crate::ops::hub::HubEntry> {
+    let Some(cat) = &view.hub_models else {
+        return Vec::new();
+    };
+    let f = view.filter.trim().to_lowercase();
+    cat.entries
+        .iter()
+        .filter(|e| {
+            f.is_empty()
+                || e.name.to_lowercase().contains(&f)
+                || e.desc.to_lowercase().contains(&f)
         })
         .cloned()
         .collect()
@@ -170,6 +188,51 @@ pub fn draw(
     }
     // Modal confirmations render last, centered over everything.
     draw_confirm_modal(frame, area, theme, view);
+    draw_password_modal(frame, area, theme, view);
+}
+
+/// Centered sudo-password modal: typed characters render as `●` — the value
+/// never appears anywhere.
+fn draw_password_modal(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    theme: &Theme,
+    view: &super::ViewState,
+) {
+    let Some(p) = &view.password else { return };
+    let width = (p.prompt.chars().count() as u16 + 8).clamp(48, 80).min(area.width);
+    let height = 7.min(area.height);
+    let x = area.x + (area.width.saturating_sub(width)) / 2;
+    let y = area.y + (area.height.saturating_sub(height)) / 2;
+    let rect = Rect { x, y, width, height };
+    frame.render_widget(Clear, rect);
+    let block = Block::bordered()
+        .border_set(border::ROUNDED)
+        .title(Span::styled(
+            " ⚠ Sudo password ",
+            Style::new().fg(theme.warn).bold(),
+        ))
+        .border_style(Style::new().fg(theme.warn));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let dots: String = "●".repeat(p.buffer.chars().count());
+    let lines = vec![
+        Line::from(Span::raw(format!(" {}", p.prompt))),
+        Line::from(""),
+        Line::from(Span::styled(
+            format!(" {dots}▏"),
+            Style::new().fg(theme.label),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            " Enter submit · Esc cancel",
+            Style::new().fg(theme.dim),
+        )),
+    ];
+    frame.render_widget(
+        Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }),
+        inner,
+    );
 }
 
 /// ASCII wordmark — ANSI Shadow (rendered from the canonical .flf, not
@@ -349,25 +412,33 @@ fn draw_gauge_row(
     } else {
         format!("CPU · {}", snap.host.cpu_model)
     };
+    let disk_sub = format!(
+        "{}/{}",
+        fmt_gb(snap.host.disk_used_bytes),
+        fmt_gb(snap.host.disk_total_bytes)
+    );
 
     if area.width < 72 {
-        let rows = area.height / 3;
-        let [gpu_z, cpu_z, mem_z] = Layout::vertical([
+        let rows = area.height / 4;
+        let [gpu_z, cpu_z, mem_z, disk_z] = Layout::vertical([
             Constraint::Length(rows),
             Constraint::Length(rows),
-            Constraint::Length(area.height.saturating_sub(rows * 2)),
-        ]).areas::<3>(area);
+            Constraint::Length(rows),
+            Constraint::Length(area.height.saturating_sub(rows * 3)),
+        ]).areas::<4>(area);
         gauge_box(frame, gpu_z, theme, format!("GPU · {gpu_name}"), gpu_used, gpu_total, vram_sub, theme.provider_color("llama.cpp"));
         gauge_box(frame, cpu_z, theme, cpu_title.clone(), (cpu_pct as u64).min(100), 100, format!("{cpu_pct:.0}% system-wide"), theme.provider_color("vllm"));
         gauge_box(frame, mem_z, theme, "MEM".into(), snap.host.ram_used_bytes, snap.host.ram_total_bytes, mem_sub, theme.provider_color("hf"));
+        gauge_box(frame, disk_z, theme, "DISK · /".into(), snap.host.disk_used_bytes, snap.host.disk_total_bytes, disk_sub, theme.provider_color("ollama"));
         return;
     }
 
-    let [gpu_z, cpu_z, mem_z] = Layout::horizontal([
-        Constraint::Percentage(42),
-        Constraint::Percentage(24),
+    let [gpu_z, cpu_z, mem_z, disk_z] = Layout::horizontal([
         Constraint::Percentage(34),
-    ]).areas::<3>(area);
+        Constraint::Percentage(21),
+        Constraint::Percentage(22),
+        Constraint::Percentage(23),
+    ]).areas::<4>(area);
     let gpu_sub = format!(
         "{}/{} · {} · {}",
         fmt_gb(gpu_used),
@@ -378,6 +449,7 @@ fn draw_gauge_row(
     gauge_box(frame, gpu_z, theme, format!("GPU · {gpu_name}"), gpu_used, gpu_total, gpu_sub, theme.provider_color("llama.cpp"));
     gauge_box(frame, cpu_z, theme, cpu_title, (cpu_pct as u64).min(100), 100, format!("{cpu_pct:.0}% system-wide"), theme.provider_color("vllm"));
     gauge_box(frame, mem_z, theme, "MEM".into(), snap.host.ram_used_bytes, snap.host.ram_total_bytes, mem_sub, theme.provider_color("hf"));
+    gauge_box(frame, disk_z, theme, "DISK · /".into(), snap.host.disk_used_bytes, snap.host.disk_total_bytes, disk_sub, theme.provider_color("ollama"));
 }
 
 // ---------------------------------------------------------------------------
@@ -804,6 +876,76 @@ fn draw_details_pane(
         frame.render_widget(Paragraph::new(lines), inner);
     };
 
+    // Hub tab → remote model details with tag variants.
+    if view.focus == Focus::Tabs && view.tab == 5 {
+        let entries = display_hub(view);
+        let Some(entry) = entries.get(view.hub_selected) else {
+            placeholder("focus the Hub list with j/k, / to search");
+            return;
+        };
+        let kv = |k: &str, v: String| {
+            Line::from(vec![
+                Span::styled(format!(" {:<11}", k), Style::new().fg(theme.dim)),
+                Span::raw(v),
+            ])
+        };
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        lines.push(kv("model", entry.name.clone()));
+        if !entry.desc.is_empty() {
+            lines.push(kv("about", entry.desc.clone()));
+        }
+        lines.push(kv("source", "ollama.com registry".to_string()));
+        lines.push(Line::from(""));
+        match &view.hub_tags {
+            Some((n, tags)) if n == &entry.name => {
+                lines.push(Line::from(Span::styled(
+                    format!(" tags ({} · [/] select):", tags.len()),
+                    Style::new().fg(theme.dim),
+                )));
+                let start = view
+                    .hub_tag_selected
+                    .saturating_sub(6);
+                for (i, tag) in tags
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .take(12)
+                {
+                    let style = if i == view.hub_tag_selected {
+                        Style::new().fg(theme.ok).bold()
+                    } else {
+                        Style::new().fg(theme.label)
+                    };
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "  {} {}:{}",
+                            if i == view.hub_tag_selected { "▸" } else { " " },
+                            entry.name,
+                            tag
+                        ),
+                        style,
+                    )));
+                }
+            }
+            _ => {
+                lines.push(Line::from(Span::styled(
+                    " Enter fetch tag variants…",
+                    Style::new().fg(theme.dim),
+                )));
+            }
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            " P pull selected (modal confirm)",
+            Style::new().fg(theme.dim),
+        )));
+        frame.render_widget(
+            Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }),
+            inner,
+        );
+        return;
+    }
+
     // Tabs pane -> asset details (Inventory + Storage share the selection).
     if inventory_pane {
         let assets = display_inventory(snap, view);
@@ -958,9 +1100,83 @@ fn draw_tabs_zone(
         0 => draw_inventory_tab(frame, inner, snap, theme, filter, view),
         1 => draw_storage_tab(frame, inner, snap, theme, view),
         2 => draw_slots_tab(frame, inner, snap, theme),
-        3 => draw_gpus_tab(frame, inner, snap, theme),
-        _ => draw_logs_tab(frame, inner, snap, theme),
+        3 => draw_gpus_tab(frame, inner, snap, theme, view),
+        4 => draw_logs_tab(frame, inner, snap, theme),
+        _ => draw_hub_tab(frame, inner, theme, view),
     }
+}
+
+/// Tab [6] Hub: searchable directory of models pullable from the connected
+/// ollama registry. Live scrape with an offline curated fallback.
+fn draw_hub_tab(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    theme: &Theme,
+    view: &super::ViewState,
+) {
+    let entries = display_hub(view);
+    let status = if view.hub_loading {
+        " · fetching…"
+    } else {
+        match &view.hub_models {
+            Some(c) if c.live => " · live registry",
+            Some(_) => " · offline (curated list)",
+            None => " · press r to fetch",
+        }
+    };
+    let filter_note = if view.filter.is_empty() {
+        String::new()
+    } else {
+        format!(" · /{}", view.filter)
+    };
+    let block = Block::bordered()
+        .border_set(border::ROUNDED)
+        .title(Span::styled(
+            format!(" Hub ({}){}{status} ", entries.len(), filter_note),
+            Style::new().fg(theme.label).bold(),
+        ))
+        .border_style(Style::new().fg(theme.border));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width < 12 {
+        return;
+    }
+    if entries.is_empty() {
+        let empty = Paragraph::new(vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                if view.hub_loading {
+                    " fetching the registry directory…"
+                } else {
+                    " no models — press `r` to fetch, or / to type a search"
+                },
+                Style::new().fg(theme.dim),
+            )),
+        ]);
+        frame.render_widget(empty, inner);
+        return;
+    }
+    let rows = entries.iter().map(|e| {
+        Row::new([
+            Cell::from(e.name.clone()).style(Style::new().fg(theme.label)),
+            Cell::from(if e.desc.is_empty() {
+                "-".to_string()
+            } else {
+                e.desc.clone()
+            })
+            .style(Style::new().fg(theme.dim)),
+        ])
+    });
+    let header = Row::new([Cell::from("MODEL"), Cell::from("DESCRIPTION")])
+        .style(Style::new().fg(theme.dim).add_modifier(Modifier::BOLD));
+    let table = Table::new(
+        rows,
+        [Constraint::Length(28), Constraint::Min(20)],
+    )
+    .header(header)
+    .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+    let mut state = TableState::default().with_selected(Some(view.hub_selected));
+    frame.render_stateful_widget(table, inner, &mut state);
 }
 
 /// Tab [1]: disk-truth inventory, filtered by substring on canonical id /
@@ -1121,7 +1337,13 @@ fn draw_slots_tab(frame: &mut ratatui::Frame, area: Rect, snap: &Snapshot, theme
 
 /// Tab [4]: hardware + servers, two tables with load bars — scannable at a
 /// glance instead of a loose column of lines.
-fn draw_gpus_tab(frame: &mut ratatui::Frame, area: Rect, snap: &Snapshot, theme: &Theme) {
+fn draw_gpus_tab(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    snap: &Snapshot,
+    theme: &Theme,
+    view: &super::ViewState,
+) {
     let srv_count = snap.providers.len() as u16;
     let [hw_z, srv_z] = Layout::vertical([
         Constraint::Min(0),
@@ -1129,8 +1351,39 @@ fn draw_gpus_tab(frame: &mut ratatui::Frame, area: Rect, snap: &Snapshot, theme:
     ])
     .areas::<2>(area);
 
-    // ── Hardware: CPU / MEM / each GPU with load bars ──
+    // ── Hardware: system · CPU · MEM · each GPU with load bars ──
     let mut hw_rows: Vec<Row<'static>> = Vec::new();
+    hw_rows.push(Row::new([
+        Cell::from("OS"),
+        Cell::from(if snap.host.os_name.is_empty() {
+            snap.host.os.clone()
+        } else {
+            snap.host.os_name.clone()
+        }),
+        Cell::from(""),
+        Cell::from(""),
+        Cell::from(""),
+        Cell::from(""),
+    ]));
+    hw_rows.push(Row::new([
+        Cell::from("HOST"),
+        Cell::from(if snap.host.hostname.is_empty() {
+            "-".to_string()
+        } else {
+            snap.host.hostname.clone()
+        }),
+        Cell::from(Span::styled(
+            "kernel",
+            Style::new().fg(theme.dim),
+        )),
+        Cell::from(if snap.host.kernel.is_empty() {
+            "-".to_string()
+        } else {
+            snap.host.kernel.clone()
+        }),
+        Cell::from(""),
+        Cell::from(""),
+    ]));
     hw_rows.push(Row::new([
         Cell::from("CPU"),
         Cell::from(if snap.host.cpu_model.is_empty() {
@@ -1185,6 +1438,22 @@ fn draw_gpus_tab(frame: &mut ratatui::Frame, area: Rect, snap: &Snapshot, theme:
             Cell::from(g.power_watts.map(|w| format!("{w}W")).unwrap_or_else(|| "-".into())),
         ]));
     }
+    hw_rows.push(Row::new([
+        Cell::from("DISK"),
+        Cell::from("/ (root)"),
+        Cell::from(Span::styled(
+            crate::ui::widgets::SegmentedBar::new(snap.host.disk_used_bytes, snap.host.disk_total_bytes, 14)
+                .render_to_string(),
+            Style::new().fg(theme.provider_color("ollama")),
+        )),
+        Cell::from(format!(
+            "{}/{} GB",
+            snap.host.disk_used_bytes / 1_000_000_000,
+            snap.host.disk_total_bytes / 1_000_000_000
+        )),
+        Cell::from("-"),
+        Cell::from("-"),
+    ]));
     let hw_header = Row::new([
         Cell::from("HW"),
         Cell::from("DEVICE"),
@@ -1213,7 +1482,7 @@ fn draw_gpus_tab(frame: &mut ratatui::Frame, area: Rect, snap: &Snapshot, theme:
     .block(hw_block);
     frame.render_widget(hw_table, hw_z);
 
-    // ── Servers: one row per provider ──
+    // ── Servers: one row per provider (selectable: s start · x stop · R restart) ──
     let srv_rows = snap.providers.iter().map(|p| {
         let (glyph, color) = match p.status {
             crate::model::ProviderStatus::Running => ("●", theme.ok),
@@ -1246,7 +1515,10 @@ fn draw_gpus_tab(frame: &mut ratatui::Frame, area: Rect, snap: &Snapshot, theme:
     .style(Style::new().fg(theme.dim).add_modifier(Modifier::BOLD));
     let srv_block = Block::bordered()
         .border_set(border::ROUNDED)
-        .title(Span::styled(" Servers ", Style::new().fg(theme.label).bold()))
+        .title(Span::styled(
+            " Servers · [s] start [x] stop [R] restart ",
+            Style::new().fg(theme.label).bold(),
+        ))
         .border_style(Style::new().fg(theme.border));
     let srv_table = Table::new(
         srv_rows,
@@ -1259,8 +1531,10 @@ fn draw_gpus_tab(frame: &mut ratatui::Frame, area: Rect, snap: &Snapshot, theme:
         ],
     )
     .header(srv_header)
+    .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED))
     .block(srv_block);
-    frame.render_widget(srv_table, srv_z);
+    let mut state = TableState::default().with_selected(Some(view.srv_selected));
+    frame.render_stateful_widget(srv_table, srv_z, &mut state);
 }
 
 /// Tab [5]: live logs — kestrel's always-on event log + captured

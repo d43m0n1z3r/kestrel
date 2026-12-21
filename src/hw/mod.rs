@@ -148,8 +148,55 @@ pub fn cpu_model() -> String {
     model
 }
 
-fn detect_cpu_model() -> String {
-    #[cfg(target_os = "linux")]
+/// OS name, hostname, kernel release — via sysinfo (cross-platform), cached.
+pub fn system_identity() -> (String, String, String) {
+    use std::sync::Mutex;
+    static ID: Mutex<Option<(String, String, String)>> = Mutex::new(None);
+    let Ok(mut guard) = ID.lock() else {
+        return (String::new(), String::new(), String::new());
+    };
+    if let Some(id) = guard.as_ref() {
+        return id.clone();
+    }
+    let id = (
+        sysinfo::System::long_os_version().unwrap_or_default(),
+        sysinfo::System::host_name().unwrap_or_default(),
+        sysinfo::System::kernel_version().unwrap_or_default(),
+    );
+    *guard = Some(id.clone());
+    id
+}
+
+/// Root filesystem (used, total), cached 10 s — the sysinfo disk sweep is
+/// the dominant latency on FUSE/NTFS mounts and must not ride the 1 s TUI
+/// tick. `None` when no root mount is found.
+pub fn root_disk_cached() -> Option<(u64, u64)> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static DISK: Mutex<Option<(u64, u64, Instant)>> = Mutex::new(None);
+    const TTL: Duration = Duration::from_secs(10);
+    let Ok(mut guard) = DISK.lock() else { return None };
+    if let Some((used, total, at)) = guard.as_ref() {
+        if at.elapsed() < TTL {
+            return Some((*used, *total));
+        }
+    }
+    let disk = sysinfo::Disks::new_with_refreshed_list()
+        .list()
+        .iter()
+        .find(|d| d.mount_point() == std::path::Path::new("/"))
+        .map(|d| {
+            let total = d.total_space();
+            let used = total.saturating_sub(d.available_space());
+            (used, total)
+        });
+    if let Some((used, total)) = disk {
+        *guard = Some((used, total, Instant::now()));
+    }
+    disk
+}
+
+fn detect_cpu_model() -> String {    #[cfg(target_os = "linux")]
     {
         // /proc/cpuinfo is the cheapest source (one tiny read, no full
         // sysinfo refresh on the TUI's hot path).

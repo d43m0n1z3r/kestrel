@@ -31,6 +31,9 @@ impl Default for WindowsCollector {
 impl HardwareCollector for WindowsCollector {
     async fn collect(&self) -> KestrelResult<HardwareSnapshot> {
         let (ram_used_bytes, ram_total_bytes) = ram_snapshot();
+        let (os_name, hostname, kernel) = crate::hw::system_identity();
+        let (disk_used_bytes, disk_total_bytes) =
+            crate::hw::root_disk_cached().unwrap_or((0, 0));
         let host = HostInfo {
             cpu_usage_pct: cpu_usage(),
             os: "windows".into(),
@@ -38,6 +41,11 @@ impl HardwareCollector for WindowsCollector {
             ram_used_bytes,
             ram_total_bytes,
             cpu_model: crate::hw::cpu_model(),
+            os_name,
+            hostname,
+            kernel,
+            disk_used_bytes,
+            disk_total_bytes,
         };
 
         let rss = process_rss();

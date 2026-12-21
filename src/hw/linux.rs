@@ -48,6 +48,9 @@ impl HardwareCollector for LinuxCollector {
         // Each probe is a handful of tiny blocking syscalls; nothing here is
         // worth a spawn_blocking round-trip.
         let (ram_used_bytes, ram_total_bytes) = ram_snapshot();
+        let (os_name, hostname, kernel) = crate::hw::system_identity();
+        let (disk_used_bytes, disk_total_bytes) =
+            crate::hw::root_disk_cached().unwrap_or((0, 0));
         let host = HostInfo {
             cpu_usage_pct: cpu_usage(),
             os: "linux".into(),
@@ -55,6 +58,11 @@ impl HardwareCollector for LinuxCollector {
             ram_used_bytes,
             ram_total_bytes,
             cpu_model: crate::hw::cpu_model(),
+            os_name,
+            hostname,
+            kernel,
+            disk_used_bytes,
+            disk_total_bytes,
         };
 
         let rss = read_pid_rss();
@@ -75,6 +83,9 @@ impl HardwareCollector for LinuxCollector {
     /// to the compact header and the dominant latency (NTFS/FUSE mounts).
     async fn collect_lean(&self) -> KestrelResult<HardwareSnapshot> {
         let (ram_used_bytes, ram_total_bytes) = ram_snapshot();
+        let (os_name, hostname, kernel) = crate::hw::system_identity();
+        let (disk_used_bytes, disk_total_bytes) =
+            crate::hw::root_disk_cached().unwrap_or((0, 0));
         let host = HostInfo {
             cpu_usage_pct: cpu_usage(),
             os: "linux".into(),
@@ -82,6 +93,11 @@ impl HardwareCollector for LinuxCollector {
             ram_used_bytes,
             ram_total_bytes,
             cpu_model: crate::hw::cpu_model(),
+            os_name,
+            hostname,
+            kernel,
+            disk_used_bytes,
+            disk_total_bytes,
         };
         let unattributed_vram_bytes = unattributed_vram(&host.gpus, &BTreeMap::new());
         Ok(HardwareSnapshot {
