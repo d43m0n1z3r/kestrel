@@ -42,6 +42,28 @@ model, one glance tells you what's eating your VRAM, one command reclaims it.
 
 ## 🚀 Quick Start
 
+### Install (prebuilt binaries)
+
+**Linux / macOS**
+```bash
+curl --proto '=https' --tlsv1.2 -fsSL \
+  https://raw.githubusercontent.com/daemonizer/kestrel/main/install.sh | sh
+```
+
+**Windows (PowerShell)**
+```powershell
+irm https://raw.githubusercontent.com/daemonizer/kestrel/main/install.ps1 | iex
+```
+
+Both install the latest release with a SHA-256 checksum check, to
+`~/.local/bin` (Linux/macOS) or `~\bin\kestrel` (Windows, added to PATH).
+Pin a version with `KESTREL_VERSION=v0.1.0` / `$env:KESTREL_VERSION`.
+Supported: Linux x86_64/aarch64, macOS Intel/Apple Silicon, Windows x86_64.
+If [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) is installed,
+`cargo binstall kestrel` resolves to the same release binaries.
+
+### Build from source
+
 ```bash
 git clone https://github.com/daemonizer/kestrel && cd kestrel
 cargo install --path .                    # lean, read-only core
@@ -49,7 +71,8 @@ cargo install --path . --features full    # + daemon (SQLite) & proxy (axum)
 ```
 
 > ⚠️ **`cargo install kestrel` is NOT this project.** An unrelated crates.io
-> crate squats the name (v0.0.1, library-only). Install from source.
+> crate squats the name (v0.0.1, library-only). Install from a release or
+> from source.
 
 First flight:
 

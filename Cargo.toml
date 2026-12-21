@@ -8,6 +8,10 @@ description = "htop + nvtop + docker ps + ncdu, purpose-built for every local AI
 license = "MIT"
 readme = "README.md"
 
+[package.metadata.binstall]
+pkg = "kestrel-{version}-{target}"
+bin-dir = "kestrel-{version}-{target}/kestrel{binary-ext}"
+
 [dependencies]
 # POSIX: restore default SIGPIPE so `kestrel ls | head` exits cleanly
 libc = "0.2"
