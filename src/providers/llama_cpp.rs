@@ -1,0 +1,379 @@
+//! llama.cpp `llama-server` adapter — `SPEC.md` §5.
+//!
+//! Live: `/health` (200 ready, 503 loading), `/props`, `/v1/models`, `/slots`
+//! on configured ports (default 9931 + 8080) plus `/proc`-discovered ports.
+//! Disk: model files from `-m/--model` cmdline args of running servers.
+//! instance_id conventions (reconcile.rs): `path:<model path>` for tier-2
+//! matching, `llama_cpp:<port>` for port-only instances.
+
+use crate::config::Config;
+use crate::error::KestrelResult;
+use crate::model::{
+    ApiDialect, Capability, InstanceState, LoadedInstance, ModelAsset, Provider, ProviderKind,
+    ProviderStatus,
+};
+use crate::providers::discover;
+use crate::providers::{ProviderScan, ProviderAdapter};
+
+use std::time::Duration;
+
+pub const DEFAULT_PORTS: &[u16] = &[9931, 8080];
+const HTTP_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone)]
+pub struct LlamaCppAdapter {
+    ports: Vec<u16>,
+}
+
+impl LlamaCppAdapter {
+    pub fn new(cfg: &Config) -> Self {
+        let mut ports: Vec<u16> = cfg
+            .providers
+            .get("llama_cpp")
+            .map(|p| p.ports.clone())
+            .unwrap_or_default();
+        if ports.is_empty() {
+            ports.extend_from_slice(DEFAULT_PORTS);
+        }
+        Self { ports }
+    }
+
+    fn client() -> KestrelResult<reqwest::Client> {
+        reqwest::Client::builder()
+            .timeout(HTTP_TIMEOUT)
+            .connect_timeout(HTTP_TIMEOUT)
+            .build()
+            .map_err(|e| crate::error::KestrelError::Runtime(format!("http client: {e}")))
+    }
+
+    /// Probe one port: /health → /props → /v1/models → /slots.
+    async fn probe_port(&self, client: &reqwest::Client, port: u16) -> Option<LoadedInstance> {
+        let base = format!("http://127.0.0.1:{port}");
+        let health = client.get(format!("{base}/health")).send().await.ok()?;
+        if !health.status().is_success() {
+            // 503 = loading (SPEC §5) — still a live instance.
+            let state = if health.status().as_u16() == 503 {
+                InstanceState::Loading
+            } else {
+                return None; // 404/401/etc: not a llama-server on this port
+            };
+            return Some(self.instance(base, port, state, None, None, None));
+        }
+
+        // /props (model path + context) and /slots run concurrently — both
+        // only matter once /health said "llama-server".
+        let props_fut = async {
+            match client.get(format!("{base}/props")).send().await {
+                Ok(r) if r.status().is_success() => r.json::<serde_json::Value>().await.ok(),
+                _ => None,
+            }
+        };
+        let slots_fut = async {
+            match client.get(format!("{base}/slots")).send().await {
+                Ok(r) if r.status().is_success() => r.json::<serde_json::Value>().await.ok(),
+                _ => None,
+            }
+        };
+        let (props, slots_raw) = tokio::join!(props_fut, slots_fut);
+        let model_path = props
+            .as_ref()
+            .and_then(|p| p.get("model_path").or_else(|| p.get("model")))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        // Phantom filter (observed: any loopback service answering `/health`
+        // 200 got reported as a llama-server). A real llama-server exposes
+        // model identity via `/props` — require it.
+        if model_path.is_none() {
+            return None;
+        }
+        let ctx = props.as_ref().and_then(|p| {
+            p.get("default_generation_settings")
+                .and_then(|d| d.get("n_ctx"))
+                .or_else(|| p.get("total_ctx"))
+                .or_else(|| p.get("n_ctx"))
+                .and_then(|v| v.as_u64())
+        });
+
+        // /slots (may 404 when --slots not enabled)
+        let slots: Option<(u32, u32)> = slots_raw
+            .and_then(|v| v.as_array().cloned())
+        .map(|arr| {
+                let total = arr.len() as u32;
+                let busy = arr
+                    .iter()
+                    .filter(|s| s.get("is_processing").and_then(|b| b.as_bool()).unwrap_or(false))
+                    .count() as u32;
+                (total, busy)
+            });
+
+        Some(self.instance(base, port, InstanceState::Ready, model_path, ctx, slots))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn instance(
+        &self,
+        base: String,
+        port: u16,
+        state: InstanceState,
+        model_path: Option<String>,
+        ctx: Option<u64>,
+        slots: Option<(u32, u32)>,
+    ) -> LoadedInstance {
+        let instance_id = match &model_path {
+            Some(p) => format!("path:{p}"),
+            None => format!("llama_cpp:{port}"),
+        };
+        LoadedInstance {
+            instance_id,
+            provider_id: format!("llama_cpp:{port}"),
+            model_asset_id: None, // reconcile.rs links via path/hash
+            pid: None,
+            state,
+            vram_bytes: 0,
+            ram_bytes: 0,
+            gpu_split_pct: None,
+            gpu_indices: vec![],
+            ctx_configured: ctx,
+            kv_cache_bytes: None,
+            slots_total: slots.map(|(t, _)| t),
+            slots_busy: slots.map(|(_, b)| b),
+            keep_alive_expires_at: None,
+            prompt_tps: None,
+            gen_tps: None,
+            ttft_ms: None,
+            queue_depth: None,
+            uptime_sec: None,
+            endpoint_url: Some(base),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ProviderAdapter for LlamaCppAdapter {
+    fn id(&self) -> String {
+        "llama_cpp".to_string()
+    }
+
+    async fn scan(&self) -> KestrelResult<ProviderScan> {
+        let timing = std::env::var_os("KESTREL_TIMING").is_some();
+        let t0 = std::time::Instant::now();
+        // Probe order: user-configured ports first (authoritative), then
+        // /proc-discovered extras (SPEC §5 non-default port discovery).
+        let mut ordered: Vec<u16> = self.ports.clone();
+        if let Ok(procs) = discover::scan_processes() {
+            for p in procs.iter().filter(|p| p.exe_hint.contains("llama")) {
+                if let Some(port) = p.port {
+                    if !ordered.contains(&port) {
+                        ordered.push(port);
+                    }
+                }
+            }
+        }
+        if let Ok(listeners) = discover::scan_listening_ports() {
+            for (_, port) in listeners {
+                if !ordered.contains(&port) {
+                    ordered.push(port);
+                }
+            }
+        }
+        // Cap total probes (SPEC §5). All ports probed concurrently: wall time
+        // is one probe, not the sum (perf target SPEC §2).
+        ordered.truncate(16);
+        if timing {
+            eprintln!("[timing] llama_cpp discover: {:?} ports={:?}", t0.elapsed(), ordered);
+        }
+
+        let client = Self::client()?;
+        let mut set = tokio::task::JoinSet::new();
+        for port in ordered.iter().copied() {
+            let adapter = self.clone();
+            let client = client.clone();
+            set.spawn(async move {
+                let t = std::time::Instant::now();
+                let r = adapter.probe_port(&client, port).await;
+                if std::env::var_os("KESTREL_TIMING").is_some() {
+                    eprintln!("[timing] llama_cpp probe :{port} {:?}", t.elapsed());
+                }
+                (port, r)
+            });
+        }
+        let mut probed: Vec<(u16, Option<LoadedInstance>)> = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            if let Ok(pair) = joined {
+                probed.push(pair);
+            }
+        }
+        // Keep config-first ordering semantics (position in `ordered`), not
+        // raw port numbers — user-configured endpoints stay authoritative.
+        let rank: std::collections::HashMap<u16, usize> =
+            ordered.iter().enumerate().map(|(i, p)| (*p, i)).collect();
+        probed.sort_by_key(|(p, _)| rank.get(p).copied().unwrap_or(usize::MAX));
+
+        let mut loaded = Vec::new();
+        let mut assets = Vec::new();
+
+        for (port, inst) in probed {
+            if let Some(inst) = inst {
+                // Disk truth from the running process's -m path.
+                if let Some(path) = inst
+                    .instance_id
+                    .strip_prefix("path:")
+                    .map(std::path::PathBuf::from)
+                {
+                    if let Ok(mut asset) = crate::parsers::parse_any(&path) {
+                        asset.provider_refs.push(crate::model::ProviderRef {
+                            provider_id: format!("llama_cpp:{port}"),
+                            kind: crate::model::ProviderKind::LlamaCpp,
+                            local_ref: path.to_string_lossy().into_owned(),
+                            quantization: asset.quantization.clone(),
+                        });
+                        assets.push(asset);
+                    }
+                    // Parse failure degrades to a minimal asset — never a crash.
+                    else if let Ok(meta) = std::fs::metadata(&path) {
+                        let mut asset = minimal_asset(&path, meta.len());
+                        asset.provider_refs.push(crate::model::ProviderRef {
+                            provider_id: format!("llama_cpp:{port}"),
+                            kind: crate::model::ProviderKind::LlamaCpp,
+                            local_ref: path.to_string_lossy().into_owned(),
+                            quantization: asset.quantization.clone(),
+                        });
+                        assets.push(asset);
+                    }
+                }
+                loaded.push(inst);
+            }
+        }
+
+        let status = if loaded.is_empty() {
+            ProviderStatus::Stopped
+        } else {
+            ProviderStatus::Running
+        };
+        let provider = Provider {
+            id: "llama_cpp".into(),
+            kind: ProviderKind::LlamaCpp,
+            status,
+            version: None,
+            pid: None,
+            bind_addr: Some("127.0.0.1".into()),
+            port: self.ports.first().copied(),
+            base_urls: loaded
+                .iter()
+                .filter_map(|l| l.endpoint_url.clone())
+                .collect(),
+            api_dialects: vec![ApiDialect::Openai, ApiDialect::Anthropic],
+            auth_enabled: None,
+            capabilities: Capability::LIST_DISK
+                .union(Capability::LIST_LIVE)
+                .union(Capability::LOAD)
+                .union(Capability::UNLOAD)
+                .union(Capability::METRICS)
+                .union(Capability::SLOTS),
+        };
+
+        Ok(ProviderScan {
+            provider: Some(provider),
+            assets,
+            loaded,
+        })
+    }
+}
+
+/// Degrade gracefully: minimal asset from path + size when header parsing fails.
+fn minimal_asset(path: &std::path::Path, bytes: u64) -> ModelAsset {
+    let quantization = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(crate::ops::extract_quantization);
+    ModelAsset {
+        canonical_id: crate::model::canonical_id(
+            crate::model::ModelFormat::Gguf,
+            None,
+            quantization.as_deref(),
+            None,
+        ),
+        display_name: path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "unknown".into()),
+        provider_refs: vec![],
+        storage_paths: vec![path.to_path_buf()],
+        family: None,
+        architecture: None,
+        param_count_b: None,
+        format: crate::model::ModelFormat::Gguf,
+        quantization,
+        apparent_bytes: bytes,
+        unique_bytes: bytes,
+        content_hash: None,
+        dedupe_group_id: None,
+        context_max: None,
+        modalities: vec![crate::model::Modality::Text],
+        capabilities: vec![],
+        companion_files: vec![],
+        license: None,
+        integrity_status: crate::model::IntegrityStatus::Ok,
+        last_modified: None,
+        last_used_at: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_ports_when_unconfigured() {
+        let cfg = Config::default();
+        let a = LlamaCppAdapter::new(&cfg);
+        assert_eq!(a.ports, vec![9931, 8080]);
+    }
+
+    #[test]
+    fn config_ports_override_defaults() {
+        let mut cfg = Config::default();
+        cfg.providers.insert(
+            "llama_cpp".into(),
+            crate::config::ProviderConfig {
+                enabled: true,
+                host: None,
+                ports: vec![9042],
+                extra_model_dirs: vec![],
+            },
+        );
+        let a = LlamaCppAdapter::new(&cfg);
+        assert_eq!(a.ports, vec![9042]);
+    }
+
+    #[test]
+    fn instance_id_uses_path_when_known() {
+        let a = LlamaCppAdapter::new(&Config::default());
+        let inst = a.instance(
+            "http://127.0.0.1:9931".into(),
+            9931,
+            InstanceState::Ready,
+            Some("/models/q.gguf".into()),
+            Some(16384),
+            Some((4, 2)),
+        );
+        assert_eq!(inst.instance_id, "path:/models/q.gguf");
+        assert_eq!(inst.slots_total, Some(4));
+        assert_eq!(inst.slots_busy, Some(2));
+        assert_eq!(inst.ctx_configured, Some(16384));
+    }
+
+    #[test]
+    fn instance_id_falls_back_to_port() {
+        let a = LlamaCppAdapter::new(&Config::default());
+        let inst = a.instance(
+            "http://127.0.0.1:8080".into(),
+            8080,
+            InstanceState::Ready,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(inst.instance_id, "llama_cpp:8080");
+    }
+}
