@@ -316,6 +316,9 @@ pub struct HostInfo {
     /// Whole-system CPU utilization (0..=100) from the last refresh.
     #[serde(default)]
     pub cpu_usage_pct: f32,
+    /// CPU model name, e.g. `AMD Ryzen 9 7945HX` — empty when undetectable.
+    #[serde(default)]
+    pub cpu_model: String,
 }
 
 // ---------------------------------------------------------------------------

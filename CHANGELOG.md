@@ -4,6 +4,43 @@ All notable changes to this project will be documented in this file.
 
 ## [0.1.0] — 2026-12-21
 
+### UX round 6 — phantom rows, duplicate assets, always-on logs
+
+- **Phantom `sha256-…` llama.cpp rows eliminated (root cause found)**: ollama's
+  runner workers are llama.cpp-derived — they answer `/health` + `/props` on an
+  ephemeral port, which the llama.cpp adapter probed blind and claimed.
+  Observed live: loading any ollama model produced a fake llama_cpp row named
+  after the ollama blob (`sha256-5d89…`) that died with it and could not be
+  unloaded directly. Fixed three ways: ports owned by ollama processes are
+  skipped (`/proc/<pid>/fd` socket-inode attribution + ppid-chain detection),
+  and any `/props` model path whose filename is a content-addressed ollama
+  blob (`sha256-` + 64 hex) is refused. Verified live: gemma load → exactly
+  one Active row, zero `sha256` strings anywhere.
+- **Duplicate Inventory rows merged**: raw_dir and the running llama-server
+  both parsed the same GGUF, producing two assets with the same name
+  (observed with Ternary-Bonsai on load). `reconcile::merge_assets` now
+  merges twins by content-derived canonical id, content hash, or canonicalized
+  storage path — richer metadata wins, storage paths + provider refs union,
+  `:unknown` ids never merge by id (two distinct unparsed files can collide).
+- **Logs tab is real and nothing is hidden anymore**: every load/unload/free
+  event is appended to `~/.local/state/kestrel/kestrel.log` (XDG-aware,
+  `KESTREL_STATE_DIR` override), spawned llama-servers capture their stderr to
+  `~/.local/state/kestrel/llama_cpp-<port>.log` (was `/dev/null`), and the TUI
+  Logs tab tails all of them + provider logs with OOM/CUDA/error
+  classification. `kestrel logs` includes the same sources; file tailing reads
+  only the trailing 64 KiB so a multi-MB server log can't slow the 250 ms TUI
+  redraw.
+- **Storage & Dupes navigation fixed**: j/k/arrows moved the hidden models
+  selection on tab 2 (focus check required `tab == 0`), so the highlighted row
+  never moved. Inventory and Storage share the selection — `tab <= 1` now.
+- **Empty-state text** for the Active Models pane: "no loaded models · press
+  [1], pick a model with j/k and load it with `l`" instead of a bare table.
+- **CPU model name** displayed: `HostInfo.cpu_model` (from `/proc/cpuinfo`,
+  sysinfo fallback, cached) — the CPU gauge box reads `CPU · 13th Gen
+  Intel(R)…` and the GPUs & PIDs tab shows the full name.
+- **Asset Details drawer wraps**: long canonical ids / provider refs wrap to
+  the next line instead of being clipped at the drawer border.
+
 ### UX round 4 — llama.cpp control, VRAM truth, discoverability
 
 - **`u` now works on llama.cpp rows**: unloading SIGTERMs the `llama-server`

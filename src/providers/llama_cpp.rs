@@ -20,6 +20,23 @@ use std::time::Duration;
 pub const DEFAULT_PORTS: &[u16] = &[9931, 8080];
 const HTTP_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Ollama stores its weights as content-addressed blobs named
+/// `sha256-<64 hex>`. Its runner workers are llama.cpp-derived and answer
+/// `/health` + `/props` on ephemeral ports — probed blind, they surfaced as
+/// phantom llama.cpp instances (observed live: loading an ollama model
+/// produced an extra `sha256-5d89…` row that died with it). Any such file is
+/// ollama-managed: the ollama adapter already reports it via /api/ps.
+fn is_ollama_blob(model_path: &str) -> bool {
+    std::path::Path::new(model_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            name.len() == 71
+                && name.starts_with("sha256-")
+                && name[7..].chars().all(|c| c.is_ascii_hexdigit())
+        })
+}
+
 #[derive(Debug, Clone)]
 pub struct LlamaCppAdapter {
     ports: Vec<u16>,
@@ -88,9 +105,15 @@ impl LlamaCppAdapter {
         // Phantom filter (observed: any loopback service answering `/health`
         // 200 got reported as a llama-server). A real llama-server exposes
         // model identity via `/props` — require it.
-        if model_path.is_none() {
+        let Some(model_path) = model_path else {
+            return None;
+        };
+        // Ollama runner workers (llama.cpp-derived) expose /props with their
+        // blob path — those models belong to the ollama adapter.
+        if is_ollama_blob(&model_path) {
             return None;
         }
+        let model_path = Some(model_path);
         let ctx = props.as_ref().and_then(|p| {
             p.get("default_generation_settings")
                 .and_then(|d| d.get("n_ctx"))
@@ -174,6 +197,23 @@ impl ProviderAdapter for LlamaCppAdapter {
     async fn scan(&self) -> KestrelResult<ProviderScan> {
         let timing = std::env::var_os("KESTREL_TIMING").is_some();
         let t0 = std::time::Instant::now();
+        // Ports owned by ollama processes (server or runner children) belong
+        // to the ollama adapter — probing them blind reported phantom
+        // llama.cpp instances. Same-user processes are attributable via
+        // /proc/<pid>/fd; cross-user ones fall back to the blob-name filter
+        // in probe_port.
+        let ollama_ports: std::collections::HashSet<u16> = {
+            let owners = discover::socket_inode_owners();
+            discover::scan_listening_ports()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|(inode, port)| {
+                    owners.get(&inode).copied().and_then(|pid| {
+                        discover::is_ollama_family(pid).then_some(port)
+                    })
+                })
+                .collect()
+        };
         // Probe order: user-configured ports first (authoritative), then
         // /proc-discovered extras (SPEC §5 non-default port discovery).
         let mut ordered: Vec<u16> = self.ports.clone();
@@ -188,6 +228,9 @@ impl ProviderAdapter for LlamaCppAdapter {
         }
         if let Ok(listeners) = discover::scan_listening_ports() {
             for (_, port) in listeners {
+                if ollama_ports.contains(&port) {
+                    continue;
+                }
                 if !ordered.contains(&port) {
                     ordered.push(port);
                 }
@@ -403,5 +446,20 @@ mod tests {
             Some(4243),
         );
         assert_eq!(inst.instance_id, "llama_cpp:8080");
+    }
+
+    #[test]
+    fn ollama_blobs_are_filtered() {
+        // Real ollama blob layout (observed phantom: sha256-5d89fb9600b8ffa8…)
+        assert!(is_ollama_blob(
+            "/usr/share/ollama/.ollama/models/blobs/sha256-5d89fb9600b8ffa82a5291abcdef0123456789abcdef0123456789abcdef0123"
+        ));
+        assert!(is_ollama_blob("/root/.ollama/models/blobs/sha256-a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2"));
+        // Real GGUF files never carry the content-addressed blob name.
+        assert!(!is_ollama_blob(
+            "/home/daemonizer/models/bonsai-4b/Ternary-Bonsai-2-4B-Q2_0.gguf"
+        ));
+        assert!(!is_ollama_blob("sha256-short"));
+        assert!(!is_ollama_blob("/models/sha256-notallhex1234567890123456789012345678901234567890123456789012345678901234"));
     }
 }

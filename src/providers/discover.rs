@@ -134,6 +134,63 @@ fn is_ollama_child(pid: u32) -> bool {
     parent_cmd.contains("ollama")
 }
 
+/// Walk up the ppid chain (max 4 levels) looking for an ollama process.
+/// Covers ollama's runner workers (`ollama serve` → runner child), which are
+/// llama.cpp-derived servers that must never surface as llama.cpp instances.
+pub fn is_ollama_family(pid: u32) -> bool {
+    let mut current = pid;
+    for _ in 0..4 {
+        let stat = std::fs::read_to_string(format!("/proc/{current}/stat")).unwrap_or_default();
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            return false;
+        };
+        let ppid = rest
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u32>().ok());
+        match ppid {
+            Some(0) | None => return false,
+            Some(p) => current = p,
+        }
+        let cmd = std::fs::read_to_string(format!("/proc/{current}/cmdline")).unwrap_or_default();
+        if cmd.contains("ollama") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Map listening-socket inode → owning pid via `/proc/<pid>/fd` links.
+/// Only same-user processes are attributable (other users' fd dirs are
+/// unreadable) — callers must treat it as best-effort.
+pub fn socket_inode_owners() -> std::collections::HashMap<u32, u32> {
+    let mut out = std::collections::HashMap::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    for entry in entries.flatten().take(MAX_SERVERS * 8) {
+        let pid: u32 = match entry.file_name().to_string_lossy().parse() {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else {
+            continue; // other user / vanished process
+        };
+        for fd in fds.flatten() {
+            let Ok(target) = std::fs::read_link(fd.path()) else { continue };
+            let link = target.to_string_lossy().into_owned();
+            let Some(inode_str) = link.strip_prefix("socket:[") else {
+                continue;
+            };
+            let Some(inode) = inode_str.trim_end_matches(']').parse::<u32>().ok() else {
+                continue;
+            };
+            out.insert(inode, pid);
+        }
+    }
+    out
+}
+
 #[derive(Debug)]
 struct ServerFlags {
     model: Option<String>,

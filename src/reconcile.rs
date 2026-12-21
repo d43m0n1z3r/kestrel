@@ -19,6 +19,12 @@ pub struct ReconcileReport {
 
 /// Link every `LoadedInstance` back to its exact `ModelAsset`.
 pub fn reconcile(models: Vec<ModelAsset>, mut loaded: Vec<LoadedInstance>) -> ReconcileReport {
+    // Multiple adapters see the same file (raw_dir scans ~/models; the running
+    // llama-server re-parses its `-m` path) — without merging, every loaded
+    // model produced a duplicate inventory row (observed live with
+    // Ternary-Bonsai).
+    let models = merge_assets(models);
+
     // Index disk assets for each matching tier.
     let mut by_hash: HashMap<String, usize> = HashMap::new();
     let mut by_path: HashMap<String, usize> = HashMap::new();
@@ -109,6 +115,107 @@ fn match_tier3_ref(
     None
 }
 
+/// Merge duplicate assets describing the SAME underlying model file.
+/// Matching keys, strongest first: canonical id, content hash, canonicalized
+/// storage path. Merged assets keep the richer metadata (content-hashed
+/// fields win) and union their storage paths + provider refs.
+pub fn merge_assets(models: Vec<ModelAsset>) -> Vec<ModelAsset> {
+    let mut merged: Vec<ModelAsset> = Vec::with_capacity(models.len());
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    let mut by_hash: HashMap<String, usize> = HashMap::new();
+    let mut by_path: HashMap<String, usize> = HashMap::new();
+
+    for m in models {
+        let mut target: Option<usize> = None;
+        // `:unknown` ids are not content-derived (parse failed / no hash) —
+        // two distinct files can collide on them, so they never merge by id.
+        let id_key = if m.canonical_id.contains(":unknown") {
+            None
+        } else {
+            Some(m.canonical_id.clone())
+        };
+        if let Some(id) = &id_key {
+            if let Some(i) = by_id.get(id) {
+                target = Some(*i);
+            }
+        }
+        if target.is_none() {
+            if let Some(h) = &m.content_hash {
+                if let Some(i) = by_hash.get(h) {
+                    target = Some(*i);
+                }
+            }
+        }
+        if target.is_none() {
+            for p in &m.storage_paths {
+                let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
+                if let Some(i) = by_path.get(&canon.to_string_lossy().into_owned()) {
+                    target = Some(*i);
+                    break;
+                }
+            }
+        }
+
+        match target {
+            Some(i) => merge_into(&mut merged[i], m),
+            None => {
+                let i = merged.len();
+                if let Some(h) = m.content_hash.clone() {
+                    by_hash.insert(h, i);
+                }
+                for p in &m.storage_paths {
+                    let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
+                    by_path.insert(canon.to_string_lossy().into_owned(), i);
+                }
+                if let Some(id) = id_key {
+                    by_id.insert(id, i);
+                }
+                merged.push(m);
+            }
+        }
+    }
+    merged
+}
+
+/// Absorb `b` into `a`, keeping the richer value per field and unioning
+/// storage paths + provider refs.
+fn merge_into(a: &mut ModelAsset, b: ModelAsset) {
+    if a.content_hash.is_none() {
+        a.content_hash = b.content_hash.clone();
+    }
+    // A successful parse beats a corrupt-synthetic twin.
+    if a.integrity_status != crate::model::IntegrityStatus::Ok {
+        a.integrity_status = b.integrity_status;
+    }
+    if a.family.is_none() { a.family = b.family.clone(); }
+    if a.architecture.is_none() { a.architecture = b.architecture.clone(); }
+    if a.quantization.is_none() { a.quantization = b.quantization.clone(); }
+    if a.param_count_b.is_none() { a.param_count_b = b.param_count_b; }
+    if a.context_max.is_none() { a.context_max = b.context_max; }
+    if a.license.is_none() { a.license = b.license.clone(); }
+    if a.last_modified.is_none() { a.last_modified = b.last_modified; }
+    if a.last_used_at.is_none() { a.last_used_at = b.last_used_at; }
+    a.apparent_bytes = a.apparent_bytes.max(b.apparent_bytes);
+    a.unique_bytes = a.unique_bytes.max(b.unique_bytes);
+    if a.display_name.len() < b.display_name.len() {
+        a.display_name = b.display_name.clone();
+    }
+    for p in b.storage_paths {
+        if !a.storage_paths.contains(&p) {
+            a.storage_paths.push(p);
+        }
+    }
+    for r in b.provider_refs {
+        if !a
+            .provider_refs
+            .iter()
+            .any(|e| e.provider_id == r.provider_id && e.local_ref == r.local_ref)
+        {
+            a.provider_refs.push(r);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,5 +294,42 @@ mod tests {
         assert_eq!(report.loaded.len(), 1, "no ghost duplicate rows");
         assert_eq!(report.loaded[0].model_asset_id, None, "clearly labeled unmapped");
         assert_eq!(report.unmapped, vec!["llama_cpp:9931/external-model".to_string()]);
+    }
+
+    #[test]
+    fn same_canonical_id_merges_into_one_asset() {
+        // raw_dir scan + running-server scan both produce this asset.
+        let a = asset("gguf:qwen35:Q2_0:abc12345", Some("abc12345"));
+        let mut b = asset("gguf:qwen35:Q2_0:abc12345", Some("abc12345"));
+        b.provider_refs.clear();
+        b.provider_refs.push(ProviderRef {
+            provider_id: "llama_cpp:9931".into(),
+            kind: ProviderKind::LlamaCpp,
+            local_ref: "/models/x.gguf".into(),
+            quantization: None,
+        });
+        let report = reconcile(vec![a, b], vec![]);
+        assert_eq!(report.models.len(), 1, "duplicate inventory row merged");
+        assert_eq!(report.models[0].provider_refs.len(), 2, "refs unioned");
+    }
+
+    #[test]
+    fn same_storage_path_merges_even_with_unknown_ids() {
+        let mut a = asset("gguf:unknown:Q2_0:unknown", None);
+        a.storage_paths = vec!["/models/dupe.gguf".into()];
+        let mut b = asset("gguf:qwen35:Q2_0:abc12345", Some("abc12345"));
+        b.storage_paths = vec!["/models/dupe.gguf".into()];
+        let report = reconcile(vec![a, b], vec![]);
+        assert_eq!(report.models.len(), 1, "path-keyed merge");
+        // Richer metadata survives the merge.
+        assert_eq!(report.models[0].content_hash.as_deref(), Some("abc12345"));
+    }
+
+    #[test]
+    fn distinct_models_are_never_merged() {
+        let a = asset("gguf:a:Q4:11111111", Some("11111111"));
+        let b = asset("gguf:b:Q4:22222222", Some("22222222"));
+        let report = reconcile(vec![a, b], vec![]);
+        assert_eq!(report.models.len(), 2);
     }
 }

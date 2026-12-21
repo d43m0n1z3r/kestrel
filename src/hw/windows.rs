@@ -37,6 +37,7 @@ impl HardwareCollector for WindowsCollector {
             gpus: nvml_gpus(),
             ram_used_bytes,
             ram_total_bytes,
+            cpu_model: crate::hw::cpu_model(),
         };
 
         let rss = process_rss();

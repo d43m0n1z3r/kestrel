@@ -54,6 +54,7 @@ impl HardwareCollector for LinuxCollector {
             gpus: nvml_gpus(),
             ram_used_bytes,
             ram_total_bytes,
+            cpu_model: crate::hw::cpu_model(),
         };
 
         let rss = read_pid_rss();
@@ -80,6 +81,7 @@ impl HardwareCollector for LinuxCollector {
             gpus: crate::hw::nvml_gpus_lean(),
             ram_used_bytes,
             ram_total_bytes,
+            cpu_model: crate::hw::cpu_model(),
         };
         let unattributed_vram_bytes = unattributed_vram(&host.gpus, &BTreeMap::new());
         Ok(HardwareSnapshot {

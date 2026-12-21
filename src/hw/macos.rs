@@ -43,6 +43,7 @@ impl HardwareCollector for MacosCollector {
             gpus: Vec::new(),
             ram_used_bytes,
             ram_total_bytes,
+            cpu_model: crate::hw::cpu_model(),
         };
 
         Ok(HardwareSnapshot {

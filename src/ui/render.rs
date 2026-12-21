@@ -224,6 +224,11 @@ fn draw_gauge_row(
     );
     let cpu_pct = snap.host.cpu_usage_pct;
     let mem_sub = format!("{}/{}", fmt_gb(snap.host.ram_used_bytes), fmt_gb(snap.host.ram_total_bytes));
+    let cpu_title = if snap.host.cpu_model.is_empty() {
+        "CPU".to_string()
+    } else {
+        format!("CPU · {}", snap.host.cpu_model)
+    };
 
     if area.width < 72 {
         let rows = area.height / 3;
@@ -233,7 +238,7 @@ fn draw_gauge_row(
             Constraint::Length(area.height.saturating_sub(rows * 2)),
         ]).areas::<3>(area);
         gauge_box(frame, gpu_z, theme, format!("GPU · {gpu_name}"), gpu_used, gpu_total, vram_sub, theme.provider_color("llama.cpp"));
-        gauge_box(frame, cpu_z, theme, "CPU".into(), (cpu_pct as u64).min(100), 100, format!("{cpu_pct:.0}% system-wide"), theme.provider_color("vllm"));
+        gauge_box(frame, cpu_z, theme, cpu_title.clone(), (cpu_pct as u64).min(100), 100, format!("{cpu_pct:.0}% system-wide"), theme.provider_color("vllm"));
         gauge_box(frame, mem_z, theme, "MEM".into(), snap.host.ram_used_bytes, snap.host.ram_total_bytes, mem_sub, theme.provider_color("hf"));
         return;
     }
@@ -251,7 +256,7 @@ fn draw_gauge_row(
         gpu.and_then(|g| g.power_watts).map(|w| format!("{w}W")).unwrap_or_else(|| "-".into()),
     );
     gauge_box(frame, gpu_z, theme, format!("GPU · {gpu_name}"), gpu_used, gpu_total, gpu_sub, theme.provider_color("llama.cpp"));
-    gauge_box(frame, cpu_z, theme, "CPU".into(), (cpu_pct as u64).min(100), 100, format!("{cpu_pct:.0}% system-wide"), theme.provider_color("vllm"));
+    gauge_box(frame, cpu_z, theme, cpu_title, (cpu_pct as u64).min(100), 100, format!("{cpu_pct:.0}% system-wide"), theme.provider_color("vllm"));
     gauge_box(frame, mem_z, theme, "MEM".into(), snap.host.ram_used_bytes, snap.host.ram_total_bytes, mem_sub, theme.provider_color("hf"));
 }
 
@@ -308,7 +313,10 @@ fn draw_asset_drawer(
         " l load · u unload · Enter close"
     };
     lines.push(Line::from(Span::styled(hint, Style::new().fg(theme.dim))));
-    frame.render_widget(Paragraph::new(lines), area);
+    frame.render_widget(
+        Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }),
+        area,
+    );
 }
 
 /// Slim strip under the gauges: provider VRAM breakdown + throughput (left),
@@ -475,6 +483,22 @@ fn draw_active_models(
         Cell::from("TTL"),
     ])
     .style(Style::new().fg(theme.dim).add_modifier(Modifier::BOLD));
+
+    if list.is_empty() {
+        let empty = Paragraph::new(vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                " no loaded models",
+                Style::new().fg(theme.dim).bold(),
+            )),
+            Line::from(Span::styled(
+                " press [1], pick a model with j/k and load it with `l`",
+                Style::new().fg(theme.dim),
+            )),
+        ]);
+        frame.render_widget(empty, inner);
+        return;
+    }
 
     let rows = list.iter().map(|inst| loaded_row(inst, snap, theme, now));
     let widths = [
@@ -892,6 +916,14 @@ fn draw_slots_tab(frame: &mut ratatui::Frame, area: Rect, snap: &Snapshot, theme
 /// Tab [4]: GPUs + top RSS PIDs (unattributed VRAM visibility, `SPEC.md` §6.C).
 fn draw_gpus_tab(frame: &mut ratatui::Frame, area: Rect, snap: &Snapshot, theme: &Theme) {
     let mut lines: Vec<Line<'static>> = Vec::new();
+    if snap.host.cpu_model.is_empty() {
+        lines.push(Line::from(Span::styled("  CPU: unknown", Style::new().fg(theme.dim))));
+    } else {
+        lines.push(Line::from(Span::styled(
+            format!("  CPU: {}", snap.host.cpu_model),
+            Style::new().fg(theme.label),
+        )));
+    }
     for g in &snap.host.gpus {
         lines.push(Line::from(Span::styled(
             format!(
@@ -924,13 +956,35 @@ fn draw_gpus_tab(frame: &mut ratatui::Frame, area: Rect, snap: &Snapshot, theme:
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-/// Tab [5]: normalized warnings (full `kestrel logs` arrives in phase 3).
+/// Tab [5]: live logs — kestrel's always-on event log + captured
+/// llama-server stderr + provider logs, classified OOM/CUDA/error, followed
+/// by current snapshot warnings.
 fn draw_logs_tab(frame: &mut ratatui::Frame, area: Rect, snap: &Snapshot, theme: &Theme) {
+    let budget = area.height.saturating_sub(1) as usize;
     let mut lines: Vec<Line<'static>> = Vec::new();
-    if snap.warnings.is_empty() {
-        lines.push(Line::from(Span::styled("  no warnings", Style::new().fg(theme.dim))));
+
+    let files = crate::ops::logs::default_log_files();
+    let tailed = crate::ops::logs::tail_from_files(&files, 80);
+    if tailed.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  no log lines yet — load/unload events land in ~/.local/state/kestrel/kestrel.log",
+            Style::new().fg(theme.dim),
+        )));
     }
-    for w in snap.warnings.iter().take(area.height.saturating_sub(1) as usize) {
+    for line in tailed.into_iter().take(budget) {
+        let (glyph, color) = match line.class {
+            crate::ops::logs::LineClass::Oom => ("✖ OOM ", theme.err),
+            crate::ops::logs::LineClass::Error => ("✖ ", theme.err),
+            crate::ops::logs::LineClass::Cuda => ("◆ ", theme.warn),
+            crate::ops::logs::LineClass::Nan => ("⚠ NaN ", theme.warn),
+            crate::ops::logs::LineClass::Info => ("  ", theme.label),
+        };
+        lines.push(Line::from(vec![
+            Span::styled(glyph.to_string(), Style::new().fg(color)),
+            Span::styled(truncate(&line.text, 160), Style::new().fg(color)),
+        ]));
+    }
+    for w in snap.warnings.iter().take(budget.saturating_sub(lines.len())) {
         lines.push(Line::from(Span::styled(format!("  ⚠ {w}"), Style::new().fg(theme.warn))));
     }
     frame.render_widget(Paragraph::new(lines), area);

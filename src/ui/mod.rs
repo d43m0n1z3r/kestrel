@@ -360,7 +360,10 @@ fn handle_key(view: &Shared<ViewState>, data: &Shared<Option<Snapshot>>, code: K
         Some(s) => render::display_inventory(s, &view),
         None => Vec::new(),
     };
-    let inventory_focus = view.focus == Focus::Tabs && view.tab == 0;
+    // Inventory AND Storage & Dupes share the asset selection (observed bug:
+    // on the storage tab, j/k/arrows moved the hidden models selection
+    // instead, so the highlighted row never moved).
+    let inventory_focus = view.focus == Focus::Tabs && view.tab <= 1;
 
     match code {
         K::Char('q') | K::Esc => Action::Quit,

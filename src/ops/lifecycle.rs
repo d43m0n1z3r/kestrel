@@ -192,6 +192,10 @@ pub async fn free_reclaim(keep: Option<&str>) -> KestrelResult<(u64, usize, std:
         }
     }
     let evicted = unload_all_keep(keep).await?;
+    crate::ops::logs::log_event(
+        "free",
+        &format!("evicted {evicted} instance(s), ~{} VRAM", human_bytes(evictable_bytes)),
+    );
     Ok((evictable_bytes, evicted, t0.elapsed()))
 }
 
@@ -399,6 +403,7 @@ pub async fn load_model(
                 )));
             }
             let ttl_desc = ttl.map(|t| format!("ttl {t}")).unwrap_or_else(|| "provider default ttl".into());
+            crate::ops::logs::log_event("load", &format!("ollama `{model}` ({ttl_desc})"));
             Ok(format!("loaded `{model}` ({ttl_desc})"))
         }
     }
@@ -507,8 +512,21 @@ async fn llama_cpp_load(cfg: &Config, model_path: &str, ctx: Option<u64>) -> Kes
         cmd.arg("-c").arg(ctx.to_string());
     }
     cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stdout(std::process::Stdio::null());
+    // stderr → kestrel's state dir: server logs are always saved on disk and
+    // tailable via `kestrel logs` / the TUI Logs tab (never /dev/null).
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(crate::ops::logs::llama_log_path(port))
+    {
+        Ok(f) => {
+            cmd.stderr(std::process::Stdio::from(f));
+        }
+        Err(_) => {
+            cmd.stderr(std::process::Stdio::null());
+        }
+    }
     // llama.cpp dlopen()s its GPU backends (libggml-cuda.so …) at startup.
     // Make sure the build directory is on LD_LIBRARY_PATH, otherwise a
     // CUDA-capable build silently falls back to CPU-only (observed live:
@@ -529,6 +547,10 @@ async fn llama_cpp_load(cfg: &Config, model_path: &str, ctx: Option<u64>) -> Kes
     let child = cmd
         .spawn()
         .map_err(|e| KestrelError::Runtime(format!("spawn llama-server: {e}")))?;
+    crate::ops::logs::log_event(
+        "load",
+        &format!("llama_cpp `{model_path}` :{port} pid {}", child.id()),
+    );
     Ok(format!(
         "started llama-server pid {} · :{port} · warming up (health 503 while loading)",
         child.id()
@@ -576,6 +598,10 @@ pub async fn unload_model(
                         .unwrap_or(false);
                     if ok {
                         terminated += 1;
+                        crate::ops::logs::log_event(
+                            "unload",
+                            &format!("llama_cpp pid {pid} ({model})"),
+                        );
                     }
                 }
             }
@@ -628,6 +654,7 @@ pub async fn unload_model(
             .unwrap_or(false);
         if ok {
             evicted += 1;
+            crate::ops::logs::log_event("unload", &format!("ollama `{name}`"));
         }
     }
     Ok(evicted)

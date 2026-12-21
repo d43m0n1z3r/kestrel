@@ -134,6 +134,47 @@ pub fn cpu_usage() -> f32 {
     sys.global_cpu_usage()
 }
 
+/// CPU model name (e.g. `AMD Ryzen 9 7945HX`), cached — it never changes at
+/// runtime. Empty string when undetectable.
+pub fn cpu_model() -> String {
+    use std::sync::Mutex;
+    static MODEL: Mutex<Option<String>> = Mutex::new(None);
+    let Ok(mut guard) = MODEL.lock() else { return String::new() };
+    if let Some(m) = guard.as_ref() {
+        return m.clone();
+    }
+    let model = detect_cpu_model();
+    *guard = Some(model.clone());
+    model
+}
+
+fn detect_cpu_model() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        // /proc/cpuinfo is the cheapest source (one tiny read, no full
+        // sysinfo refresh on the TUI's hot path).
+        if let Ok(info) = std::fs::read_to_string("/proc/cpuinfo") {
+            for line in info.lines() {
+                if line.starts_with("model name") {
+                    if let Some(v) = line.split_once(':') {
+                        let name = v.1.trim();
+                        if !name.is_empty() {
+                            return name.to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // sysinfo fallback (macOS / Windows / unusual Linux).
+    let mut sys = sysinfo::System::new();
+    sys.refresh_cpu_all();
+    sys.cpus()
+        .first()
+        .map(|c| c.brand().trim().to_string())
+        .unwrap_or_default()
+}
+
 /// Shared helper: NVML optional init → GPUs (empty vec when no NVIDIA driver).
 ///
 /// The NVML handle is cached process-wide (`Mutex<Option<Nvml>>`): init costs

@@ -29,13 +29,90 @@ pub struct LogsReport {
 /// How many lines to tail per source.
 const TAIL_LINES: usize = 100;
 
+/// Read window for tailing: only the last 64 KiB of a file are read so a
+/// multi-MB server log can't make the TUI logs tab (redrawn at 250 ms) slow.
+const TAIL_WINDOW: u64 = 64 * 1024;
+
+// ---------------------------------------------------------------------------
+// Kestrel's own always-on event log (~/.local/state/kestrel/)
+// ---------------------------------------------------------------------------
+
+/// State dir: `$KESTREL_STATE_DIR` > `$XDG_STATE_HOME/kestrel` >
+/// `~/.local/state/kestrel`. Override the env var in tests.
+pub fn state_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("KESTREL_STATE_DIR") {
+        if !d.is_empty() {
+            return PathBuf::from(d);
+        }
+    }
+    if let Ok(x) = std::env::var("XDG_STATE_HOME") {
+        if !x.is_empty() {
+            return PathBuf::from(x).join("kestrel");
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".local/state/kestrel")
+}
+
+/// Append one event line: `2026-12-21T20:31:02Z [load] loaded …`. Best-effort
+/// — logging must never fail an operation (disk full / read-only fs ignored).
+pub fn log_event(source: &str, msg: &str) {
+    let dir = state_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let line = format!(
+        "{} [{source}] {msg}\n",
+        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    );
+    use std::io::Write as _;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("kestrel.log"))
+    {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+/// Where a spawned llama-server's stderr is captured:
+/// `<state_dir>/llama_cpp-<port>.log` (always on disk, tailable, never hidden).
+pub fn llama_log_path(port: u16) -> PathBuf {
+    state_dir().join(format!("llama_cpp-{port}.log"))
+}
+
+/// Kestrel's own log files (event log + captured llama-server stderr).
+pub fn kestrel_log_files() -> Vec<PathBuf> {
+    let dir = state_dir();
+    let mut out = Vec::new();
+    let event = dir.join("kestrel.log");
+    if event.exists() {
+        out.push(event);
+    }
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        let mut llama_logs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().starts_with("llama_cpp-"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        llama_logs.sort();
+        out.extend(llama_logs);
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Source discovery
 // ---------------------------------------------------------------------------
 
-/// Files that *exist* under `~/.ollama/logs/*.log` plus the LM Studio log
-/// (platform-appropriate path). Missing paths are skipped silently.
-fn default_log_files() -> Vec<PathBuf> {
+/// Files that *exist* under `~/.ollama/logs/*.log`, the LM Studio log
+/// (platform-appropriate path) and kestrel's own state-dir logs. Missing
+/// paths are skipped silently.
+pub fn default_log_files() -> Vec<PathBuf> {
     let mut out = Vec::new();
     let Some(home) = std::env::var("HOME").ok().filter(|h| !h.is_empty()) else {
         return out;
@@ -62,6 +139,8 @@ fn default_log_files() -> Vec<PathBuf> {
     if lmstudio.exists() {
         out.push(lmstudio);
     }
+    // Kestrel's own always-on logs (event log + captured llama-server stderr).
+    out.extend(kestrel_log_files());
     out
 }
 
@@ -110,12 +189,23 @@ pub fn journalctl_cmd(unit: Option<&str>, follow: bool, lines: usize) -> std::pr
 // Tail helper
 // ---------------------------------------------------------------------------
 
-/// Last `n` lines of a file (reads whole file — fine for small server logs).
+/// Last `n` lines of a file, reading at most the trailing [`TAIL_WINDOW`]
+/// bytes (server logs can grow unbounded; the TUI tails every redraw).
 fn tail_lines(path: &std::path::Path, n: usize) -> Option<Vec<String>> {
-    let content = std::fs::read_to_string(path).ok()?;
-    let mut lines: Vec<&str> = content.lines().collect();
-    let start = lines.len().saturating_sub(n);
-    Some(lines.drain(start..).map(str::to_string).collect())
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(TAIL_WINDOW);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = String::new();
+    file.read_to_string(&mut buf).ok()?;
+    let mut lines: Vec<&str> = buf.lines().collect();
+    // A mid-UTF-8 / mid-line window start leaves one bogus first line — drop it.
+    if start > 0 && !lines.is_empty() {
+        lines.remove(0);
+    }
+    let take = lines.len().saturating_sub(n);
+    Some(lines.drain(take..).map(str::to_string).collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -316,6 +406,56 @@ mod tests {
         // n larger than file → whole file
         let t = tail_lines(&p, 100).unwrap();
         assert_eq!(t.len(), 4);
+    }
+
+    #[test]
+    fn tail_lines_caps_read_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("big.log");
+        let long_line = "x".repeat(200_000);
+        let content = format!("{long_line}\nlast after window\n");
+        std::fs::write(&p, &content).unwrap();
+        // 200 kB line exceeds the 64 kB window: the tail still returns the
+        // final line, never fails or reads the whole file.
+        let t = tail_lines(&p, 5).unwrap();
+        assert_eq!(t.last().map(String::as_str), Some("last after window"));
+    }
+
+    /// Serializes tests that mutate process-global env (edition-2024 unsafe).
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn log_event_appends_to_state_dir() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        // SAFETY(test): process-global env under ENV_LOCK; restored below.
+        unsafe { std::env::set_var("KESTREL_STATE_DIR", tmp.path()) };
+        log_event("load", "loaded `m`");
+        log_event("unload", "unloaded 1 instance(s)");
+        let content = std::fs::read_to_string(tmp.path().join("kestrel.log")).unwrap();
+        assert!(content.contains("[load] loaded `m`"));
+        assert!(content.contains("[unload] unloaded 1 instance(s)"));
+        assert_eq!(content.lines().count(), 2, "one line per event");
+        unsafe { std::env::remove_var("KESTREL_STATE_DIR") };
+    }
+
+    #[test]
+    fn kestrel_log_files_includes_event_and_llama_logs() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("KESTREL_STATE_DIR", tmp.path()) };
+        log_event("test", "probe");
+        std::fs::write(tmp.path().join("llama_cpp-9931.log"), "srv log\n").unwrap();
+        std::fs::write(tmp.path().join("unrelated.txt"), "no").unwrap();
+        let files = kestrel_log_files();
+        let names: Vec<String> = files
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.contains(&"kestrel.log".to_string()));
+        assert!(names.contains(&"llama_cpp-9931.log".to_string()));
+        assert!(!names.iter().any(|n| n == "unrelated.txt"));
+        unsafe { std::env::remove_var("KESTREL_STATE_DIR") };
     }
 
     #[test]
