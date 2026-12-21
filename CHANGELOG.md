@@ -7,9 +7,12 @@ All notable changes to this project will be documented in this file.
 ### UX round 15 — hub search box, backspace fix
 
 - **Backspace typed `h` in the filter** (observed): terminals that send
-  Backspace as Ctrl+H leaked the modifier chord into the char handler. Key
-  events now carry their modifiers; Ctrl/Alt/Super chords are ignored
-  (Ctrl+C still quits). Verified: `qwen`+Backspace → `qwe`.
+  Backspace as Ctrl+H (0x08) leak the modifier chord into the char handler.
+  Fix, in two steps: modifier chords are ignored outright (Ctrl+C still
+  quits), and — since crossterm reports that same 0x08 byte as
+  `Backspace + CONTROL` — the chord is stripped for Backspace so it works in
+  the `/` filter and the Hub `\` search box on both terminal flavors.
+  Verified: `qwen`+2×Backspace → `qwe`, `llama`+Backspace → `llam`.
 - **Hub has its own search box (`\`)**: a visible `\ search: …▏` line inside
   the Hub tab — Enter applies a live registry search, Esc cancels, the box
   persists showing the applied query. The global `/` filter is now only for

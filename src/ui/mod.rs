@@ -646,21 +646,24 @@ fn handle_key(
 ) -> Action {
     use ratatui::crossterm::event::KeyModifiers as Mods;
     use KeyCode as K;
-    let code = key.code;
 
     let mut view = view_arc_lock(view);
-    // Modifier chords: no bindings use Ctrl/Alt/Super chords, but terminals
-    // send Backspace as Ctrl+H — without this guard it types `h` into the
-    // filter (observed). Ctrl+C still quits.
-    if key
+    // Modifier chords have no bindings — but two special cases: Ctrl+C quits,
+    // and terminals that send Backspace as Ctrl+H (0x08) make crossterm
+    // report `Backspace` + CONTROL, so the chord must be stripped for it
+    // (otherwise real backspaces die alongside the stray `h` they caused).
+    let code = if key
         .modifiers
         .intersects(Mods::CONTROL | Mods::ALT | Mods::SUPER)
     {
-        return match (key.modifiers, code) {
-            (Mods::CONTROL, K::Char('c')) => Action::Quit,
-            _ => Action::None,
-        };
-    }
+        match (key.modifiers, key.code) {
+            (Mods::CONTROL, K::Char('c')) => return Action::Quit,
+            (_, K::Backspace) => K::Backspace,
+            _ => return Action::None,
+        }
+    } else {
+        key.code
+    };
     // Password prompt swallows everything but typing/backspace/submit/cancel.
     if view.password.is_some() {
         return match code {
