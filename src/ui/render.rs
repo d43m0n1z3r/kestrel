@@ -121,7 +121,11 @@ pub fn draw(
 ) {
     let area = frame.area();
     let hint_h: u16 = if area.height >= 24 { 1 } else { 0 };
-    let banner_h: u16 = if area.height >= 26 && area.width >= 72 { 3 } else { 0 };
+    let banner_h: u16 = if area.height >= 30 && area.width >= 72 {
+        6 + u16::from(area.height >= 33)
+    } else {
+        0
+    };
     let rows = snap
         .loaded
         .len()
@@ -168,26 +172,53 @@ pub fn draw(
     draw_confirm_modal(frame, area, theme, view);
 }
 
-/// ASCII wordmark (figlet `smshadow`), centered, accent-colored. Hidden on
-/// short/narrow terminals where the space matters more than the art.
-const BANNER: [&str; 3] = [
-    " |  / __|  __|__ __|_ \\ __| |    ",
-    " . <  _| \\__ \\   |    / _|  |    ",
-    "_|\\_\\___|____/  _| _|_\\___|____| ",
+/// ASCII wordmark — ANSI Shadow style, the heavy block letterform. The
+/// vertical fade (bold → dim) gives it depth; hidden on short/narrow
+/// terminals where the rows matter more than the art.
+const BANNER: [&str; 6] = [
+    "██╗  ██╗███████╗███████╗████████╗██████╗ ███████╗██╗     ",
+    "██║ ██╔╝██╔════╝██╔════╝╚══██╔══╝██╔══██╗██╔════╝██║     ",
+    "█████╔╝ █████╗  ███████╗   ██║   ██████╔╝█████╗  ██║     ",
+    "██╔═██╗ ██╔══╝  ╚════██║   ██║   ██╔══██╗██╔══╝  ╚═╝     ",
+    "██║  ██╗███████╗███████║   ██║   ██║  ██║███████╗██╗     ",
+    "╚═╝  ╚═╝╚══════╝╚══════╝   ╚═╝   ╚═╝  ╚═╝╚══════╝╚═╝     ",
 ];
+
+const BANNER_TAGLINE: &str = "═══◆═══  L O C A L   A I   F L E E T   C O N T R O L  ═══◆═══";
 
 fn draw_banner(frame: &mut ratatui::Frame, area: Rect, theme: &Theme) {
     let w = BANNER.iter().map(|l| l.chars().count()).max().unwrap_or(0) as u16;
-    if area.width < w || area.height < 3 {
+    if area.width < w || area.height < 6 {
         return;
     }
     let x = area.x + (area.width - w) / 2;
     for (i, line) in BANNER.iter().enumerate() {
+        // Vertical fade: bright cap rows, dimmed lower rows — a 3-D feel
+        // without needing truecolor gradients.
+        let style = if i < 3 {
+            Style::new().fg(theme.ok).bold()
+        } else {
+            Style::new().fg(theme.ok).add_modifier(Modifier::DIM)
+        };
         let rect = Rect { x, y: area.y + i as u16, width: w, height: 1 };
         frame.render_widget(
+            Paragraph::new(Line::from(Span::styled((*line).to_string(), style))),
+            rect,
+        );
+    }
+    // Tagline only when the terminal can afford the extra row.
+    if area.height >= 7 && area.width >= BANNER_TAGLINE.chars().count() as u16 {
+        let tw = BANNER_TAGLINE.chars().count() as u16;
+        let rect = Rect {
+            x: area.x + (area.width - tw) / 2,
+            y: area.y + 6,
+            width: tw,
+            height: 1,
+        };
+        frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                (*line).to_string(),
-                Style::new().fg(theme.ok).bold(),
+                BANNER_TAGLINE.to_string(),
+                Style::new().fg(theme.dim),
             ))),
             rect,
         );

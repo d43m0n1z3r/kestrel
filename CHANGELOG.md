@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [0.1.0] — 2026-12-21
 
+### UX round 12 — aggressive wordmark
+
+- **ANSI-Shadow block banner** replaces the thin smshadow header: heavy
+  solid-block `KESTREL` letterforms (6 rows) with a bold→dim vertical fade
+  for depth, over a `═══◆═══  L O C A L   A I   F L E E T   C O N T R O L
+  ═══◆═══` tagline. Shown on terminals ≥30 rows (tagline from 33), hidden
+  below that so small windows keep their rows.
+
 ### UX round 11 — banner, always-on details pane, GPUs tab redesign
 
 - **ASCII wordmark** (figlet `smshadow`, accent-colored, centered) above the
