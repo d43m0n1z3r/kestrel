@@ -192,7 +192,7 @@ fn gauge_box(
     );
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            format!(" {}", truncate(&sub, inner.width as usize - 2)),
+            format!(" {sub}"),
             Style::new().fg(theme.label),
         ))),
         num_l,
@@ -215,7 +215,7 @@ fn draw_gauge_row(
     let gpu = snap.host.gpus.first();
     let gpu_used = gpu.map(|g| g.vram_used_bytes).unwrap_or(0);
     let gpu_total = gpu.map(|g| g.vram_total_bytes).unwrap_or(0);
-    let gpu_name = gpu.map(|g| truncate(&g.name, 18)).unwrap_or_else(|| "none".into());
+    let gpu_name = gpu.map(|g| g.name.clone()).unwrap_or_else(|| "none".into());
     let vram_sub = format!(
         "{}/{} · {}",
         fmt_gb(gpu_used),
@@ -274,8 +274,8 @@ fn draw_asset_drawer(
         ])
     };
     let mut lines: Vec<Line<'static>> = Vec::new();
-    lines.push(kv("model", truncate(&asset.display_name, area.width as usize - 14)));
-    lines.push(kv("canonical", truncate(&asset.canonical_id, area.width as usize - 14)));
+    lines.push(kv("model", asset.display_name.clone()));
+    lines.push(kv("canonical", asset.canonical_id.clone()));
     lines.push(kv(
         "format",
         crate::model::format_label(asset.format).to_string(),
@@ -297,7 +297,7 @@ fn draw_asset_drawer(
     for r in asset.provider_refs.iter().take(3) {
         lines.push(kv(
             "ref",
-            truncate(&format!("{}:{}", r.provider_id, r.local_ref), area.width as usize - 14),
+            format!("{}:{}", r.provider_id, r.local_ref),
         ));
     }
     lines.push(Line::from(""));
@@ -557,7 +557,10 @@ fn user_facing_name(inst: &LoadedInstance, snap: &Snapshot) -> String {
     inst.instance_id.clone()
 }
 
-/// Right-hand detail drawer for the selected instance (toggle with `Enter`).
+/// Right-hand detail drawer. Shows the selection of the pane it was opened
+/// from (Models -> instance details; Tabs -> asset details) and keeps
+/// following that pane's selection while open. Text wraps instead of
+/// truncating, so long ids/paths stay fully visible.
 fn draw_drawer(
     frame: &mut ratatui::Frame,
     area: Rect,
@@ -566,14 +569,15 @@ fn draw_drawer(
     view: &super::ViewState,
     now: DateTime<Utc>,
 ) {
-    let list = display_list(snap, view);
-    let inventory_focus = view.focus == Focus::Tabs && view.tab <= 1;
+    let inventory_pane = view.focus == Focus::Tabs;
+    let (title, assets, list) = if inventory_pane {
+        (" Asset Details ", display_inventory(snap, view), Vec::new())
+    } else {
+        (" Model Details ", Vec::new(), display_list(snap, view))
+    };
     let block = Block::bordered()
         .border_set(border::ROUNDED)
-        .title(Span::styled(
-            if inventory_focus { " Asset Details " } else { " Details " },
-            Style::new().fg(theme.label).bold(),
-        ))
+        .title(Span::styled(title, Style::new().fg(theme.label).bold()))
         .border_style(Style::new().fg(theme.border));
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -581,37 +585,30 @@ fn draw_drawer(
         return;
     }
 
-    // Tabs [1]/[2]: details for the INVENTORY-selected asset (its disk truth
-    // doubles as the Storage & Dupes detail — same list, same selection).
-    let inventory_focus = view.focus == Focus::Tabs && view.tab <= 1;
-    if inventory_focus {
-        let assets = display_inventory(snap, view);
+    let nothing = || {
+        Paragraph::new(Line::from(Span::styled(
+            " nothing selected",
+            Style::new().fg(theme.dim),
+        )))
+    };
+
+    // Tabs pane -> asset details (Inventory + Storage share the selection).
+    if inventory_pane {
         let Some(asset) = assets.get(view.inv_selected) else {
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    " nothing selected",
-                    Style::new().fg(theme.dim),
-                ))),
-                inner,
-            );
+            frame.render_widget(nothing(), inner);
             return;
         };
         draw_asset_drawer(frame, inner, asset, theme, view);
         return;
     }
 
+    // Models pane -> instance details.
     let Some(inst) = list.get(view.selected) else {
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                " nothing selected",
-                Style::new().fg(theme.dim),
-            ))),
-            inner,
-        );
+        frame.render_widget(nothing(), inner);
         return;
     };
 
-    let asset = inst
+    let linked = inst
         .model_asset_id
         .as_deref()
         .and_then(|id| snap.models.iter().find(|m| m.canonical_id == id));
@@ -650,38 +647,27 @@ fn draw_drawer(
         lines.push(kv("pid", pid.to_string()));
     }
     if let Some(url) = &inst.endpoint_url {
-        lines.push(kv("endpoint", truncate(url, inner.width as usize - 14)));
+        lines.push(kv("endpoint", url.clone()));
     }
-    if let Some(a) = asset {
+    if let Some(a) = linked {
         lines.push(Line::from(""));
-        lines.push(kv("canonical", truncate(&a.canonical_id, inner.width as usize - 14)));
-        lines.push(kv(
-            "size",
-            crate::ui::format::fmt_bytes(a.apparent_bytes),
-        ));
+        lines.push(kv("canonical", a.canonical_id.clone()));
         if let Some(q) = &a.quantization {
             lines.push(kv("quant", q.clone()));
         }
         if let Some(f) = &a.family {
             lines.push(kv("family", f.clone()));
         }
-        lines.push(Line::from(vec![
-            Span::styled(format!(" {:<10}", "integrity"), Style::new().fg(theme.dim)),
-            Span::styled(
-                integrity_label(a.integrity_status).to_string(),
-                Style::new().fg(match a.integrity_status {
-                    crate::model::IntegrityStatus::Ok => theme.ok,
-                    _ => theme.warn,
-                }),
-            ),
-        ]));
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        " l load · u unload · c copy",
+        " l load · u unload · c copy id",
         Style::new().fg(theme.dim),
     )));
-    frame.render_widget(Paragraph::new(lines), inner);
+    frame.render_widget(
+        Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }),
+        inner,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -732,7 +718,7 @@ fn draw_tabs_zone(
             .areas::<2>(inner);
         match tab {
             0 => draw_inventory_tab(frame, list_z, snap, theme, filter, view),
-            1 => draw_storage_tab(frame, list_z, snap, theme),
+            1 => draw_storage_tab(frame, list_z, snap, theme, view),
             _ => {}
         }
         draw_drawer(frame, drawer_z, snap, theme, view, now);
@@ -740,7 +726,7 @@ fn draw_tabs_zone(
     }
     match tab {
         0 => draw_inventory_tab(frame, inner, snap, theme, filter, view),
-        1 => draw_storage_tab(frame, inner, snap, theme),
+        1 => draw_storage_tab(frame, inner, snap, theme, view),
         2 => draw_slots_tab(frame, inner, snap, theme),
         3 => draw_gpus_tab(frame, inner, snap, theme),
         _ => draw_logs_tab(frame, inner, snap, theme),
@@ -771,7 +757,7 @@ fn draw_inventory_tab(
             .collect()
     };
     let header = Row::new([
-        Cell::from("CANONICAL ID"),
+        Cell::from("NAME"),
         Cell::from("FORMAT"),
         Cell::from("QUANT"),
         Cell::from("SIZE"),
@@ -781,7 +767,7 @@ fn draw_inventory_tab(
     .style(Style::new().fg(theme.dim).add_modifier(Modifier::BOLD));
     let rows = filtered.iter().map(|m| {
         Row::new([
-            Cell::from(truncate(&m.canonical_id, 44)),
+            Cell::from(truncate(&m.display_name, 36)),
             Cell::from(crate::model::format_label(m.format).to_string()),
             Cell::from(m.quantization.clone().unwrap_or_else(|| "-".into())),
             Cell::from(crate::ui::format::fmt_bytes(m.apparent_bytes)),
@@ -795,7 +781,7 @@ fn draw_inventory_tab(
         ])
     });
     let widths = [
-        Constraint::Min(20),
+        Constraint::Min(24),
         Constraint::Length(12),
         Constraint::Length(8),
         Constraint::Length(10),
@@ -816,34 +802,56 @@ fn draw_inventory_tab(
 }
 
 /// Tab [2]: unique vs apparent footprint per model (dupe candidates).
-fn draw_storage_tab(frame: &mut ratatui::Frame, area: Rect, snap: &Snapshot, theme: &Theme) {
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    lines.push(Line::from(Span::styled(
-        "  CANONICAL ID                        APPARENT     UNIQUE     SAVED",
-        Style::new().fg(theme.dim),
-    )));
-    let total_apparent: u64 = snap.models.iter().map(|m| m.apparent_bytes).sum();
-    let total_unique: u64 = snap.models.iter().map(|m| m.unique_bytes).sum();
-    for m in snap.models.iter().take(area.height.saturating_sub(2) as usize) {
+/// Same asset list + selection as Inventory — j/k navigates, drawer shows
+/// the selected asset's details.
+fn draw_storage_tab(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    snap: &Snapshot,
+    theme: &Theme,
+    view: &super::ViewState,
+) {
+    let assets = display_inventory(snap, view);
+    let header = Row::new([
+        Cell::from("NAME"),
+        Cell::from("APPARENT"),
+        Cell::from("UNIQUE"),
+        Cell::from("SAVED"),
+        Cell::from("REFS"),
+    ])
+    .style(Style::new().fg(theme.dim).add_modifier(Modifier::BOLD));
+    let rows = assets.iter().map(|m| {
         let saved = m.apparent_bytes.saturating_sub(m.unique_bytes);
-        lines.push(Line::from(format!(
-            "  {:<36} {:>10} {:>10} {:>10}",
-            truncate(&m.canonical_id, 35),
-            crate::ui::format::fmt_bytes(m.apparent_bytes),
-            crate::ui::format::fmt_bytes(m.unique_bytes),
-            if saved > 0 { crate::ui::format::fmt_bytes(saved) } else { "-".to_string() },
-        )));
-    }
-    lines.push(Line::from(Span::styled(
-        format!(
-            "  total: {} apparent · {} unique · {} reclaimable",
-            crate::ui::format::fmt_bytes(total_apparent),
-            crate::ui::format::fmt_bytes(total_unique),
-            crate::ui::format::fmt_bytes(total_apparent.saturating_sub(total_unique)),
-        ),
-        Style::new().fg(theme.label),
-    )));
-    frame.render_widget(Paragraph::new(lines), area);
+        Row::new([
+            Cell::from(truncate(&m.display_name, 32)),
+            Cell::from(crate::ui::format::fmt_bytes(m.apparent_bytes)),
+            Cell::from(crate::ui::format::fmt_bytes(m.unique_bytes)),
+            Cell::from(if saved > 0 {
+                crate::ui::format::fmt_bytes(saved)
+            } else {
+                "-".to_string()
+            }),
+            Cell::from(m.provider_refs.len().to_string()),
+        ])
+    });
+    let widths = [
+        Constraint::Min(24),
+        Constraint::Length(11),
+        Constraint::Length(11),
+        Constraint::Length(10),
+        Constraint::Length(6),
+    ];
+    let focused_here = view.focus == Focus::Tabs && view.tab == 1;
+    let table = Table::new(rows, widths)
+        .header(header)
+        .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED))
+        .block(Block::default());
+    let mut state = TableState::default().with_selected(if focused_here {
+        Some(view.inv_selected)
+    } else {
+        None
+    });
+    frame.render_stateful_widget(table, area, &mut state);
 }
 
 /// Tab [3]: per-instance slots / queue / KV cache.

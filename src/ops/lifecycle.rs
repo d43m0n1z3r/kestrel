@@ -509,6 +509,18 @@ async fn llama_cpp_load(cfg: &Config, model_path: &str, ctx: Option<u64>) -> Kes
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    // llama.cpp dlopen()s its GPU backends (libggml-cuda.so …) at startup.
+    // Make sure the build directory is on LD_LIBRARY_PATH, otherwise a
+    // CUDA-capable build silently falls back to CPU-only (observed live:
+    // respawned server ran CPU-only, ~6 GB RSS, 0 B VRAM).
+    if let Some(parent) = exe.parent() {
+        let mut ld = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+        let dir = parent.to_string_lossy().into_owned();
+        if !ld.split(':').any(|d| d == dir) {
+            ld = if ld.is_empty() { dir } else { format!("{dir}:{ld}") };
+        }
+        cmd.env("LD_LIBRARY_PATH", &ld);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
