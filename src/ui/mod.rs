@@ -540,7 +540,7 @@ async fn event_loop(
                     Action::HubTags(name) => {
                         let view = view.clone();
                         tokio::spawn(async move {
-                            match crate::ops::hub::tags(&name).await {
+                            match crate::ops::hub::tags_cached(&name).await {
                                 Ok(tags) => {
                                     let mut v = view.lock().unwrap();
                                     v.hub_tags = Some((name.clone(), tags));
@@ -1184,19 +1184,17 @@ fn hub_selected_name(view: &ViewState) -> Option<String> {
         .map(|e| e.name.clone())
 }
 
-/// After a hub-list move: if the tags no longer match the selection, clear
-/// them and ask the loop to fetch the new model's variants.
+/// After a hub-list selection change: fetch the model's tags unless they're
+/// already loaded for it — so a click (or j/k) populates the details pane
+/// without an extra ⏎.
 fn hub_maybe_fetch_tags(view: &ViewState) -> Option<Action> {
     let name = hub_selected_name(view)?;
-    if view
+    let need_fetch = view
         .hub_tags
         .as_ref()
         .map(|(n, _)| n != &name)
-        .unwrap_or(false)
-    {
-        return Some(Action::HubTags(name));
-    }
-    None
+        .unwrap_or(true);
+    need_fetch.then(|| Action::HubTags(name))
 }
 
 /// Visible row count of the Hub list (1 short on the first frame).

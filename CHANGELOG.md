@@ -6,6 +6,12 @@ All notable changes to this project will be documented in this file.
 
 ### UX round 16 — hub scrolling that behaves like a page
 
+- **Tag variants auto-fetch on selection** — a click (or j/k move) now
+  populates the details pane's tag list immediately; ⏎ is only needed as an
+  explicit re-fetch. A 10-minute tags cache keeps back-and-forth navigation
+  from re-hitting the registry. Verified: one click on `nomic-embed-text`
+  → tags (3) appear without ⏎; `k` to `llama3.1` → tags (4) follow.
+
 - **Hub wheel-scroll semantics reworked** (the old behavior pinned the
   highlight at the bottom edge on the way down, then walked it back up
   through the whole viewport on the way up — jarring in both directions).

@@ -119,6 +119,31 @@ pub async fn tags(name: &str) -> KestrelResult<Vec<String>> {
     Ok(tags)
 }
 
+/// Tags cache (10-min TTL) — auto-fetching on selection change must not
+/// re-hit the registry every time the user arrows back to a model.
+const TAGS_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+pub async fn tags_cached(name: &str) -> KestrelResult<Vec<String>> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<HashMap<String, (std::time::Instant, Vec<String>)>>> =
+        Mutex::new(None);
+    if let Ok(guard) = CACHE.lock() {
+        if let Some((at, tags)) = guard.as_ref().and_then(|m| m.get(name)) {
+            if at.elapsed() < TAGS_TTL {
+                return Ok(tags.clone());
+            }
+        }
+    }
+    let tags = tags(name).await?;
+    if let Ok(mut guard) = CACHE.lock() {
+        guard
+            .get_or_insert_with(HashMap::new)
+            .insert(name.to_string(), (std::time::Instant::now(), tags.clone()));
+    }
+    Ok(tags)
+}
+
 fn urlencode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
