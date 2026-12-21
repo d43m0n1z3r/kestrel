@@ -34,7 +34,9 @@ use std::time::{Duration, Instant};
 /// One input event from the reader thread — keyboard OR mouse.
 #[derive(Debug, Clone, Copy)]
 pub enum InputEvent {
-    Key(KeyCode),
+    /// Full key event: backspace on some terminals arrives as Ctrl+H, so
+    /// modifiers must survive to the handler.
+    Key(ratatui::crossterm::event::KeyEvent),
     /// (column, row, kind) for the events kestrel acts on: left click and wheel.
     Mouse(u16, u16, MouseEventKind),
 }
@@ -73,6 +75,10 @@ pub struct ViewState {
     pub hub_tag_selected: usize,
     /// Which half of the Hub owns j/k: the model list or the tag list.
     pub hub_side: HubSide,
+    /// Hub's own search box (`\`): applied query + input-mode flag + buffer.
+    pub hub_search: String,
+    pub hub_searching: bool,
+    pub hub_input: String,
 }
 
 /// Hub internal focus: ← list, → tags.
@@ -120,6 +126,9 @@ impl ViewState {
             hub_tags: None,
             hub_tag_selected: 0,
             hub_side: HubSide::List,
+            hub_search: String::new(),
+            hub_searching: false,
+            hub_input: String::new(),
         }
     }
 
@@ -202,8 +211,7 @@ pub async fn run(interval: Duration) -> KestrelResult<()> {
             if ok {
                 match ratatui::crossterm::event::read() {
                     Ok(ratatui::crossterm::event::Event::Key(k)) => {
-                        if k.kind == KeyEventKind::Press && tx.send(InputEvent::Key(k.code)).is_err()
-                        {
+                        if k.kind == KeyEventKind::Press && tx.send(InputEvent::Key(k)).is_err() {
                             break; // receiver dropped → TUI exiting
                         }
                     }
@@ -330,7 +338,7 @@ async fn event_loop(
         tokio::select! {
             Some(input) = input_rx.recv() => {
                 let action = match input {
-                    InputEvent::Key(code) => handle_key(view, data, code),
+                    InputEvent::Key(key) => handle_key(view, data, key),
                     InputEvent::Mouse(x, y, kind) => handle_mouse(view, data, x, y, kind),
                 };
                 match action {
@@ -499,11 +507,11 @@ async fn event_loop(
                     Action::HubSearch => {
                         let view = view.clone();
                         tokio::spawn(async move {
-                            let filter = {
+                            let query = {
                                 let v = view.lock().unwrap();
-                                v.filter.clone()
+                                v.hub_search.clone()
                             };
-                            match crate::ops::hub::search_cached(&filter).await {
+                            match crate::ops::hub::search_cached(&query).await {
                                 Ok(cat) => {
                                     let mut v = view.lock().unwrap();
                                     v.hub_models = Some(cat);
@@ -631,10 +639,28 @@ fn draw_frame(
 // ---------------------------------------------------------------------------
 
 /// Key dispatch. Pure/sync — async side effects come back as `Action`s.
-fn handle_key(view: &Shared<ViewState>, data: &Shared<Option<Snapshot>>, code: KeyCode) -> Action {
+fn handle_key(
+    view: &Shared<ViewState>,
+    data: &Shared<Option<Snapshot>>,
+    key: ratatui::crossterm::event::KeyEvent,
+) -> Action {
+    use ratatui::crossterm::event::KeyModifiers as Mods;
     use KeyCode as K;
+    let code = key.code;
 
     let mut view = view_arc_lock(view);
+    // Modifier chords: no bindings use Ctrl/Alt/Super chords, but terminals
+    // send Backspace as Ctrl+H — without this guard it types `h` into the
+    // filter (observed). Ctrl+C still quits.
+    if key
+        .modifiers
+        .intersects(Mods::CONTROL | Mods::ALT | Mods::SUPER)
+    {
+        return match (key.modifiers, code) {
+            (Mods::CONTROL, K::Char('c')) => Action::Quit,
+            _ => Action::None,
+        };
+    }
     // Password prompt swallows everything but typing/backspace/submit/cancel.
     if view.password.is_some() {
         return match code {
@@ -660,6 +686,35 @@ fn handle_key(view: &Shared<ViewState>, data: &Shared<Option<Snapshot>>, code: K
             },
             K::Esc => {
                 view.password = None;
+                Action::None
+            }
+            _ => Action::None,
+        };
+    }
+    // Hub's own search box (`\`): swallows keys like the other modals.
+    if view.hub_searching {
+        return match code {
+            K::Enter => {
+                view.hub_searching = false;
+                view.hub_search = view.hub_input.clone();
+                view.hub_selected = 0;
+                view.hub_tags = None;
+                view.hub_tag_selected = 0;
+                view.hub_side = HubSide::List;
+                view.hub_loading = true;
+                Action::HubSearch
+            }
+            K::Esc => {
+                view.hub_searching = false;
+                view.hub_input = view.hub_search.clone();
+                Action::None
+            }
+            K::Backspace => {
+                view.hub_input.pop();
+                Action::None
+            }
+            K::Char(c) => {
+                view.hub_input.push(c);
                 Action::None
             }
             _ => Action::None,
@@ -822,17 +877,22 @@ fn handle_key(view: &Shared<ViewState>, data: &Shared<Option<Snapshot>>, code: K
             view.hub_side = HubSide::List;
             Action::HubTags(name)
         }
-        // `/` filters (and on Hub, searches) — but only where a filterable
-        // list exists; elsewhere it would silently do nothing.
+        // `/` filters only where a filterable list exists — Hub has its own
+        // `\` search box instead.
         K::Char('/') => {
-            let filterable = matches!(view.focus, Focus::Models)
-                || inventory_focus
-                || hub_focus;
+            let filterable = matches!(view.focus, Focus::Models) || inventory_focus;
             if filterable {
                 view.filtering = true;
+            } else if hub_focus {
+                view.flash_err("filter: use \\ for the hub search box");
             } else {
                 view.flash_err("filter: nothing to filter on this tab");
             }
+            Action::None
+        }
+        K::Char('\\') if hub_focus => {
+            view.hub_searching = true;
+            view.hub_input = view.hub_search.clone();
             Action::None
         }
         K::Char('s') if !servers_focus => {

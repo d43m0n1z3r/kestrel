@@ -157,11 +157,12 @@ pub fn display_inventory(snap: &Snapshot, view: &super::ViewState) -> Vec<ModelA
 }
 
 /// The Hub tab's filtered catalog, shared by renderer + key dispatcher.
+/// Filters on the Hub's own `\` search query — not the global `/` filter.
 pub fn display_hub(view: &super::ViewState) -> Vec<crate::ops::hub::HubEntry> {
     let Some(cat) = &view.hub_models else {
         return Vec::new();
     };
-    let f = view.filter.trim().to_lowercase();
+    let f = view.hub_search.trim().to_lowercase();
     cat.entries
         .iter()
         .filter(|e| {
@@ -1211,20 +1212,46 @@ fn draw_hub_tab(
             None => " · press r to fetch",
         }
     };
-    let filter_note = if view.filter.is_empty() {
-        String::new()
-    } else {
-        format!(" · /{}", view.filter)
-    };
     let block = Block::bordered()
         .border_set(border::ROUNDED)
         .title(Span::styled(
-            format!(" Hub ({}){}{status} ", entries.len(), filter_note),
+            format!(" Hub ({}){status} ", entries.len()),
             Style::new().fg(theme.label).bold(),
         ))
         .border_style(Style::new().fg(theme.border));
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    if inner.height == 0 || inner.width < 12 {
+        return;
+    }
+
+    // Search box line: shown while typing or whenever a query is applied.
+    let search_h = if view.hub_searching || !view.hub_search.is_empty() {
+        1
+    } else {
+        0
+    };
+    let [search_z, list_z] = Layout::vertical([Constraint::Length(search_h), Constraint::Min(0)])
+        .areas::<2>(inner);
+    if search_h > 0 {
+        let text = if view.hub_searching {
+            format!(" \\ search: {}▏", view.hub_input)
+        } else {
+            format!(" \\ search: {}", view.hub_search)
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                text,
+                Style::new().fg(if view.hub_searching {
+                    theme.ok
+                } else {
+                    theme.label
+                }),
+            ))),
+            search_z,
+        );
+    }
+    let inner = list_z;
     if inner.height == 0 || inner.width < 12 {
         return;
     }
@@ -1714,7 +1741,7 @@ fn draw_hint(
             }
         }
     };
-    if view.filtering {
+    if view.filtering || view.hub_searching {
         push_line(vec![key("type", "to search"), key("enter", "apply"), key("esc", "cancel")]);
     } else if view.focus == Focus::Models {
         push_line(vec![
@@ -1761,7 +1788,7 @@ fn draw_hint(
                 key("j/k", "move"),
                 key("→/←", "tags⇄list"),
                 key("scroll", "move"),
-                key("/", "search"),
+                key("\\", "search"),
                 key("⏎", "tags"),
                 key("[/]", "tag"),
                 key("P", "pull"),

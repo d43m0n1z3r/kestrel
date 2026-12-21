@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [0.1.0] — 2026-12-22
 
+### UX round 15 — hub search box, backspace fix
+
+- **Backspace typed `h` in the filter** (observed): terminals that send
+  Backspace as Ctrl+H leaked the modifier chord into the char handler. Key
+  events now carry their modifiers; Ctrl/Alt/Super chords are ignored
+  (Ctrl+C still quits). Verified: `qwen`+Backspace → `qwe`.
+- **Hub has its own search box (`\`)**: a visible `\ search: …▏` line inside
+  the Hub tab — Enter applies a live registry search, Esc cancels, the box
+  persists showing the applied query. The global `/` filter is now only for
+  the Active Models and Inventory/Storage lists; on Hub it points to `\`.
+
 ### UX round 14 — keymap conflicts resolved, contextual guide, mouse support
 
 - **`s` conflict fixed**: services now use `S` start / `x` stop / `R` restart
