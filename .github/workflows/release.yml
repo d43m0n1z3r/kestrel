@@ -22,12 +22,13 @@ jobs:
           - target: aarch64-unknown-linux-musl
             os: ubuntu-latest
             use_cross: true
-          - target: x86_64-apple-darwin
+          # One macOS runner builds BOTH darwin targets: two hosted-runner
+          # acquisitions instead of two jobs' worth (GitHub-arm64 capacity
+          # failures left the release stuck on "job not acquired" before).
+          - target: apple-darwin
             os: macos-latest
             use_cross: false
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            use_cross: false
+            apple: true
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             use_cross: false
@@ -36,7 +37,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.apple && 'aarch64-apple-darwin x86_64-apple-darwin' || matrix.target }}
 
       - name: Install cross (musl cross-compilation)
         if: matrix.use_cross
@@ -46,22 +47,35 @@ jobs:
         if: matrix.use_cross
         run: cross build --release --features full --target ${{ matrix.target }}
 
+      - name: Build (macOS, both arches)
+        if: matrix.apple
+        run: |
+          cargo build --release --features full --target aarch64-apple-darwin
+          cargo build --release --features full --target x86_64-apple-darwin
+
       - name: Build (native)
-        if: ${{ !matrix.use_cross }}
+        if: ${{ !matrix.use_cross && !matrix.apple }}
         run: cargo build --release --features full --target ${{ matrix.target }}
 
       - name: Package (unix)
         if: ${{ !contains(matrix.target, 'windows') }}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          BIN="target/${{ matrix.target }}/release/kestrel"
-          DIR="kestrel-${VERSION}-${{ matrix.target }}"
-          mkdir -p "$DIR"
-          cp "$BIN" "$DIR/kestrel"
-          cp README.md LICENSE "$DIR/"
-          tar czf "kestrel-${VERSION}-${{ matrix.target }}.tar.gz" "$DIR"
-          sha256sum "kestrel-${VERSION}-${{ matrix.target }}.tar.gz" \
-            > "kestrel-${VERSION}-${{ matrix.target }}.tar.gz.sha256"
+          if [ -n "${{ matrix.apple }}" ]; then
+            TARGETS="aarch64-apple-darwin x86_64-apple-darwin"
+          else
+            TARGETS="${{ matrix.target }}"
+          fi
+          for T in $TARGETS; do
+            BIN="target/$T/release/kestrel"
+            DIR="kestrel-$VERSION-$T"
+            mkdir -p "$DIR"
+            cp "$BIN" "$DIR/kestrel"
+            cp README.md LICENSE "$DIR/"
+            tar czf "kestrel-$VERSION-$T.tar.gz" "$DIR"
+            sha256sum "kestrel-$VERSION-$T.tar.gz" \
+              > "kestrel-$VERSION-$T.tar.gz.sha256"
+          done
 
       - name: Package (windows)
         if: contains(matrix.target, 'windows')

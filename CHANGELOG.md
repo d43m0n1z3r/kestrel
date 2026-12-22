@@ -1,6 +1,83 @@
 # Changelog
 
 All notable changes to this project will be documented in this file.
+Format loosely follows [Keep a Changelog](https://keepachangelog.com/); the
+detailed engineering log follows the versioned sections.
+
+## [0.1.2] — 2026-12-22
+
+First fully published release (the v0.1.0/v0.1.1 tags never produced
+assets — see the CI notes below).
+
+### Added
+
+- **`kestrel hub search <query> [--source all|ollama|hf]`** — the TUI Hub's
+  browse tab on the CLI: searches ollama.com and Hugging Face (keyless,
+  10-min cache, offline curated fallback), full `--json/--jsonl/--csv`.
+- **`kestrel hub tags <model>`** — every downloadable variant of a model
+  (ollama tags or `hf.co/<user>/<repo>` files) with size + native context.
+- **`kestrel suggest [--limit N]`** — the Hub's *For You* on the CLI: catalog
+  candidates scored against this machine (est tok/s, %VRAM, FIT, SCORE) via
+  the same evaluator the TUI uses.
+- **`kestrel pull hf:<user>/<repo>[:<quant>]`** — HF gguf repos now pull from
+  the CLI (through ollama's `hf.co` support), with live progress on stderr
+  when interactive.
+- **`fit` resolves model names, not just paths**: an ollama tag resolves
+  through the installed inventory (real sizes/params from `/api/show`), and
+  not-yet-pulled models are scored from the Hub catalogs (per-tag size +
+  native ctx; ~Q4 param estimate, labeled est). `kestrel fit llama3.1:8b`
+  works without the model installed.
+- **`env` / `snippet` for installed-but-not-loaded models** — ollama serves
+  any installed tag on first request; snippets now render against the base
+  URL with an explicit "NOT LOADED" note instead of erroring.
+- **`ls --group-by drive`** — mount-point attribution via `/proc/mounts`
+  (was documented but unimplemented).
+- **`hw --csv`** — machine-readable hardware output.
+- **`compare`** marks unresolvable models `(not found)` instead of silent
+  all-dash rows.
+
+### Fixed
+
+- `pull vllm:x` and other known provider prefixes were **misrouted to
+  ollama** (misleading HTTP 400 from the wrong server) — now an honest
+  "not implemented" error.
+- `pull` had **no progress display** — multi-GB pulls sat silent for
+  minutes; now streams status/percent to stderr.
+- `fit ""` returned a confusing hub-catalog error — proper invalid-argument.
+- `inspect`/`import` on empty, truncated, or directory inputs returned raw
+  io errors ("failed to fill whole buffer") — now actionable messages.
+- `ls --min-size garbage` **silently ignored** the filter (dangerous for
+  capacity planning) — size filters validate at the argument parser.
+- `load --gpu …` was silently ignored by providers that manage placement
+  themselves — prints an explanatory note now.
+- `status --compact` printed `-0 t/s` for idle loaded models.
+- `logs --lines 0` produced an odd one-line result — rejected at parse time.
+- HF "Invalid username or password" (their 401 for missing/private repos)
+  now reads "repo not found, private, or gated (401)".
+
+### Changed
+
+- Argument validation tightened: `fit --parallel` is 1..=256, `logs
+  --lines` ≥ 1, `suggest --limit` 1..=40.
+- CI: one macOS runner builds both darwin targets — the earlier release
+  attempts died when the arm64 hosted runner couldn't be acquired ("job not
+  acquired … capacity constraints"); fewer acquisitions, same artifacts.
+
+## [0.1.1] — never published
+
+Windows cross-compile fix (`std::os::unix::fs::MetadataExt` use gated behind
+`#[cfg(unix)]` in storage). The tag built clean on all five targets but the
+release was never published (artifact-collection shell bug, fixed in the
+same window). Superseded by 0.1.2.
+
+## [0.1.0] — tag never published
+
+Initial tag; linux/macOS built, windows failed on the unix-only metadata
+call (fixed in 0.1.1). Full feature history below.
+
+---
+
+# Engineering log (pre-release development)
 
 ### UX round 21 — For-You evaluation ~5× faster
 
