@@ -94,17 +94,9 @@ kestrel top        # → [6] Hub → [f] For You
 
 ## 🖥️ The Dashboard
 
-```
-╭ GPU · NVIDIA GeForce RTX 4050 ────╮╭ CPU · Intel i7-13620H ╮╭ MEM ─────╮╭ DISK · / ──╮
-│██████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░││███░░░░░░░░░░░░░░░░░░░░││████████░░░││███████░░░░░│
-╰───────────────────────────────────╯╰───────────────────────╯╰───────────╯╰────────────╯
-╭ Active Models (2) ─────────────────────────────────────╮╭ Model Details ──────────────╮
-│MODEL              PROV      STATE    VRAM   CTX   TOK/S ││ params     3.7B             │
-│phi3:latest        ollama    ● READY  2.2G   4k    61.2  ││ est tok/s ~61 GPU · 11 CPU  │
-│Ternary-Bonsai-4B  llama.cpp ● READY  0B     256k  -     ││ est %vram  34% of 6.4 GB    │
-╰────────────────────────────────────────────────────────╯╰─────────────────────────────╯
-╭ [1] Inventory  [2] Storage & Dupes  [3] Slots  [4] GPUs & PIDs  [5] Logs  [6] Hub ─╮
-```
+<div align="center">
+  <img src="docs/assets/dashboard.png" alt="kestrel top — live fleet dashboard" width="100%">
+</div>
 
 ### Keys
 
