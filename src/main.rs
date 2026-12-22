@@ -68,7 +68,13 @@ fn run(cli: Cli) -> KestrelResult<u8> {
         Command::Load { model, provider, ctx, gpu, ttl, parallel } => {
             // `--gpu`/`--parallel` are honored by providers exposing placement
             // flags (llama.cpp `-ngl`); Ollama auto-manages placement.
-            let _ = (&gpu, &parallel);
+            if gpu != "auto" {
+                eprintln!(
+                    "note: --gpu {gpu} has no effect on this provider ({}); placement is managed server-side",
+                    provider.as_deref().unwrap_or("detected provider")
+                );
+            }
+            let _ = parallel;
             let msg = rt()?.block_on(ops::lifecycle::load_model(&cfg, provider.as_deref(), &model, ttl.as_deref(), ctx))?;
             println!("{msg}");
             Ok(0)
@@ -160,30 +166,52 @@ fn run(cli: Cli) -> KestrelResult<u8> {
             }
         }
         Command::Pull { r#ref } => {
-            // Only known prefixes are routes; bare refs (incl. tags with
-            // colons like `qwen2.5:0.5b`) default to ollama.
+            // Known provider prefixes route to their adapter; ollama tags
+            // (which contain colons: `qwen2.5:0.5b`) fall through to ollama.
+            const KNOWN: [&str; 6] = ["vllm", "sglang", "lmstudio", "localai", "llama_cpp", "llama-cpp"];
             let (provider, target) = if let Some(rest) = r#ref.strip_prefix("ollama:") {
-                ("ollama", rest)
+                ("ollama", rest.to_string())
             } else if let Some(rest) = r#ref.strip_prefix("hf:") {
-                ("hf", rest)
+                ("hf", rest.to_string())
+            } else if let Some((prefix, _)) = r#ref.split_once(':') {
+                if KNOWN.contains(&prefix) {
+                    return Err(error::KestrelError::UnsupportedByProvider(format!(
+                        "pull from `{prefix}`: not implemented (supported: ollama, hf via ollama)"
+                    )));
+                }
+                ("ollama", r#ref.clone())
             } else {
-                ("ollama", r#ref.as_str())
+                ("ollama", r#ref.clone())
+            };
+            // hf:<repo> rides ollama's hf.co pull support — same path the
+            // TUI Hub uses (kestrel pull hf:ggml-org/gemma-3-1b-it-GGUF).
+            let tag = match provider {
+                "hf" => format!("hf.co/{target}"),
+                _ => target.clone(),
             };
             let rt = rt()?;
-            match provider {
-                "ollama" => {
-                    let total = rt.block_on(ops::lifecycle::pull_ollama(&cfg, target))?;
-                    println!("pulled `{target}` ({})", ops::storage::human_bytes(total));
-                    Ok(0)
-                }
-                other => Err(error::KestrelError::UnsupportedByProvider(format!(
-                    "pull from `{other}`: not implemented (supported: ollama)"
-                ))),
+            let use_progress = std::io::IsTerminal::is_terminal(&std::io::stderr());
+            let total = if use_progress {
+                rt.block_on(ops::lifecycle::pull_ollama_progress(&cfg, &tag, &|msg| {
+                    eprint!("\r\x1b[2Kkestrel: pull {tag} — {msg}");
+                }))?
+            } else {
+                rt.block_on(ops::lifecycle::pull_ollama_progress(&cfg, &tag, &|_| {}))?
+            };
+            if use_progress {
+                eprintln!();
             }
+            println!("pulled `{tag}` ({})", ops::storage::human_bytes(total));
+            Ok(0)
         }
         Command::Import { path, provider } => {
             let p = std::path::Path::new(&path);
-            let asset = parsers::parse_any(p)?;
+            if !p.exists() {
+                return Err(error::KestrelError::InvalidArgument(format!(
+                    "`{path}` does not exist"
+                )));
+            }
+            let asset = parse_model_file(p)?;
             println!(
                 "validated `{}`: {} · {} · {} · integrity {:?}",
                 asset.display_name,
@@ -301,6 +329,8 @@ fn run(cli: Cli) -> KestrelResult<u8> {
             Ok(0)
         }
         Command::Doctor => cmd_doctor(out),
+        Command::Hub { action } => rt()?.block_on(cmd_hub(out, action)),
+        Command::Suggest { limit } => rt()?.block_on(cmd_suggest(out, limit)),
         Command::Env { model } | Command::Snippet { model } => {
             let rt = rt()?;
             let report = rt.block_on(ops::snippet::for_model(&cfg, &model))?;
@@ -406,6 +436,41 @@ fn rt() -> KestrelResult<tokio::runtime::Runtime> {
     tokio::runtime::Runtime::new().map_err(|e| error::KestrelError::Runtime(e.to_string()))
 }
 
+/// Parse a model file for inspect/fit/compare with human-readable failures:
+/// directories and empty/truncated files get actionable messages instead of
+/// raw io errors ("failed to fill whole buffer"). Also fills the sampled
+/// content hash (3-chunk BLAKE3) for a complete canonical id.
+fn parse_model_file(path: &std::path::Path) -> KestrelResult<model::ModelAsset> {
+    if path.is_dir() {
+        return Err(error::KestrelError::InvalidArgument(format!(
+            "`{}` is a directory — pass the model file itself (.gguf / .safetensors)",
+            path.display()
+        )));
+    }
+    let mut asset = match parsers::parse_any(path) {
+        Ok(a) => a,
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("failed to fill whole buffer") || msg.contains("Is a directory") {
+                return Err(error::KestrelError::InvalidArgument(format!(
+                    "`{}` is empty or truncated — not a recognizable model file",
+                    path.display()
+                )));
+            }
+            return Err(e);
+        }
+    };
+    if asset.content_hash.is_none() {
+        if let Ok(h) = ops::storage::sample_hash(path) {
+            let quant = asset.quantization.clone();
+            let family = asset.family.clone();
+            asset.content_hash = Some(h.clone());
+            asset.canonical_id = model::canonical_id(asset.format, family.as_deref(), quant.as_deref(), Some(&h));
+        }
+    }
+    Ok(asset)
+}
+
 /// Scan all providers, reconcile, print snapshot in the requested mode.
 ///
 /// Performance (SPEC §2 `< 50 ms` one-shot): all adapter scans run
@@ -506,7 +571,9 @@ fn cmd_status(out: &cli::OutputOpts) -> KestrelResult<u8> {
         // ● 2 loaded | 14.2/24 GB | 48 t/s | 1 warn
         let vram_total: u64 = snap.host.gpus.iter().map(|g| g.vram_total_bytes).sum();
         let vram_used: u64 = snap.host.gpus.iter().map(|g| g.vram_used_bytes).sum();
+        // Idle instances can report -0.0 tok/s; never print a negative zero.
         let tps: f64 = snap.loaded.iter().filter_map(|l| l.gen_tps).sum();
+        let tps = if tps == 0.0 { 0.0 } else { tps };
         println!(
             "{} {} loaded | {:.1}/{:.1} GB | {:.0} t/s | {} warn",
             if snap.loaded.is_empty() { "○" } else { "●" },
@@ -574,7 +641,7 @@ fn cmd_ls(
         return Ok(0);
     }
     match filters.group_by.as_deref() {
-        Some("provider") | Some("family") | Some("quant") => {
+        Some("provider") | Some("family") | Some("quant") | Some("drive") => {
             let key_fn: Box<dyn Fn(&model::ModelAsset) -> String> = match filters.group_by.as_deref()
             {
                 Some("provider") => Box::new(|m: &model::ModelAsset| {
@@ -585,6 +652,9 @@ fn cmd_ls(
                 }),
                 Some("family") => Box::new(|m: &model::ModelAsset| {
                     m.family.clone().unwrap_or_else(|| "unknown".into())
+                }),
+                Some("drive") => Box::new(|m: &model::ModelAsset| {
+                    drive_of(m.storage_paths.first().map(|p| p.as_path()))
                 }),
                 _ => Box::new(|m: &model::ModelAsset| {
                     m.quantization.clone().unwrap_or_else(|| "unknown".into())
@@ -615,24 +685,6 @@ fn apply_ls_filters(
     loaded: &[model::LoadedInstance],
     filters: &cli::LsFilters,
 ) -> Vec<model::ModelAsset> {
-    let parse_size = |s: &str| -> Option<u64> {
-        let s = s.trim().to_uppercase();
-        let (num, mult) = match s.strip_suffix("TB") {
-            Some(n) => (n, 1e12),
-            None => match s.strip_suffix("GB") {
-                Some(n) => (n, 1e9),
-                None => match s.strip_suffix("MB") {
-                    Some(n) => (n, 1e6),
-                    None => match s.strip_suffix("KB") {
-                        Some(n) => (n, 1e3),
-                        None => (s.as_str(), 1.0),
-                    },
-                },
-            },
-        };
-        num.trim().parse::<f64>().ok().map(|n| (n * mult) as u64)
-    };
-
     let is_loaded = |m: &model::ModelAsset| {
         loaded.iter().any(|l| {
             l.model_asset_id.as_deref() == Some(m.canonical_id.as_str())
@@ -697,21 +749,17 @@ fn apply_ls_filters(
                 }
             }
             if let Some(min) = &filters.min_size {
-                if let Some(min) = parse_size(min) {
-                    if m.apparent_bytes < min {
-                        return false;
-                    }
+                if m.apparent_bytes < min.0 {
+                    return false;
                 }
             }
             if let Some(max) = &filters.max_vram {
-                if let Some(max) = parse_size(max) {
-                    let vram = loaded
-                        .iter()
-                        .find(|l| l.model_asset_id.as_deref() == Some(m.canonical_id.as_str()))
-                        .map(|l| l.vram_bytes);
-                    if vram.is_some_and(|v| v > max) {
-                        return false;
-                    }
+                let vram = loaded
+                    .iter()
+                    .find(|l| l.model_asset_id.as_deref() == Some(m.canonical_id.as_str()))
+                    .map(|l| l.vram_bytes);
+                if vram.is_some_and(|v| v > max.0) {
+                    return false;
                 }
             }
             if let Some(days) = filters.unused_days {
@@ -743,23 +791,12 @@ fn apply_ls_filters(
 
 fn cmd_inspect(model: &str, out: &cli::OutputOpts) -> KestrelResult<u8> {
     let path = std::path::Path::new(model);
-    let mut asset = if path.exists() {
-        parsers::parse_any(path)?
-    } else {
+    if !path.exists() {
         return Err(error::KestrelError::InvalidArgument(format!(
             "`{model}` is not a readable model file (zero-load inspect works on paths)"
         )));
-    };
-    // Fill the sampled content hash (3-chunk BLAKE3) for a complete canonical id.
-    if asset.content_hash.is_none() {
-        if let Ok(h) = ops::storage::sample_hash(path) {
-            let quant = asset.quantization.clone();
-            let family = asset.family.clone();
-            asset.content_hash = Some(h.clone());
-            asset.canonical_id =
-                model::canonical_id(asset.format, family.as_deref(), quant.as_deref(), Some(&h));
-        }
     }
+    let asset = parse_model_file(path)?;
     if out.json_mode() {
         println!("{}", serde_json::to_string_pretty(&asset)?);
     } else {
@@ -806,6 +843,22 @@ fn cmd_hw(out: &cli::OutputOpts) -> KestrelResult<u8> {
     let snap = rt.block_on(async { hw::collector().collect().await })?;
     if out.json_mode() {
         println!("{}", serde_json::to_string_pretty(&snap)?);
+    } else if out.csv {
+        println!("section,key,value");
+        for g in &snap.host.gpus {
+            println!("gpu{},name,{}", g.index, ui::format::csv_escape(&g.name));
+            println!("gpu{},vram_used_bytes,{}", g.index, g.vram_used_bytes);
+            println!("gpu{},vram_total_bytes,{}", g.index, g.vram_total_bytes);
+        }
+        println!("ram,used_bytes,{}", snap.host.ram_used_bytes);
+        println!("ram,total_bytes,{}", snap.host.ram_total_bytes);
+        println!("vram_unattributed_bytes,{},", snap.unattributed_vram_bytes);
+        for (mount, free) in &snap.disk_free {
+            println!("disk_free,{},{}", ui::format::csv_escape(mount), free);
+        }
+        for (pid, bytes) in &snap.pid_memory.rss {
+            println!("pid_rss,{},{}", pid, bytes);
+        }
     } else {
         ui::format::print_hw(&snap);
     }
@@ -813,21 +866,16 @@ fn cmd_hw(out: &cli::OutputOpts) -> KestrelResult<u8> {
 }
 
 fn cmd_fit(model: &str, ctx: Option<u64>, kv: &str, parallel: u32, out: &cli::OutputOpts) -> KestrelResult<u8> {
+    if model.trim().is_empty() {
+        return Err(error::KestrelError::InvalidArgument(
+            "fit needs a model: an ollama tag, HF repo, canonical id, or file path".into(),
+        ));
+    }
     let path = std::path::Path::new(model);
     // Paths are parsed from disk; anything else resolves through the
     // provider inventory (ollama tags/names, HF-cache repos, raw dirs).
     let asset = if path.is_file() {
-        let mut asset = parsers::parse_any(path)?;
-        // Fill the sampled content hash (3-chunk BLAKE3) for a complete canonical id.
-        if asset.content_hash.is_none() {
-            if let Ok(h) = ops::storage::sample_hash(path) {
-                let quant = asset.quantization.clone();
-                let family = asset.family.clone();
-                asset.content_hash = Some(h.clone());
-                asset.canonical_id = model::canonical_id(asset.format, family.as_deref(), quant.as_deref(), Some(&h));
-            }
-        }
-        asset
+        parse_model_file(path)?
     } else {
         let cfg = config::Config::load();
         let rt = rt()?;
@@ -861,6 +909,191 @@ fn cmd_fit(model: &str, ctx: Option<u64>, kv: &str, parallel: u32, out: &cli::Ou
         hw::fit::FitVerdict::OomRisk => 5,
         _ => 0,
     })
+}
+
+/// `hub search` / `hub tags` — the TUI Hub's browse + tag cards, on the CLI.
+async fn cmd_hub(out: &cli::OutputOpts, action: cli::HubAction) -> KestrelResult<u8> {
+    use ops::hub::{self, Source};
+    let parse_source = |s: &str| -> KestrelResult<Option<Source>> {
+        match s.to_lowercase().as_str() {
+            "all" => Ok(None),
+            "ollama" => Ok(Some(Source::Ollama)),
+            "hf" | "huggingface" | "hugging_face" => Ok(Some(Source::HuggingFace)),
+            other => Err(error::KestrelError::InvalidArgument(format!(
+                "unknown --source `{other}` (use all | ollama | hf)"
+            ))),
+        }
+    };
+    match action {
+        cli::HubAction::Search { query, source } => {
+            if query.trim().is_empty() {
+                return Err(error::KestrelError::InvalidArgument(
+                    "hub search needs a query".into(),
+                ));
+            }
+            let src = parse_source(&source)?;
+            let catalog = match src {
+                Some(s) => hub::search_cached(&query, s).await?,
+                None => {
+                    // Both sources, ollama first (matches the TUI's all-tab).
+                    let mut merged = hub::search_cached(&query, Source::Ollama).await?;
+                    if let Ok(hf) = hub::search_cached(&query, Source::HuggingFace).await {
+                        merged.entries.extend(hf.entries);
+                        merged.live = merged.live || hf.live;
+                    }
+                    merged
+                }
+            };
+            if out.json_mode() {
+                if out.jsonl {
+                    for e in &catalog.entries {
+                        println!("{}", serde_json::to_string(e)?);
+                    }
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&catalog)?);
+                }
+                return Ok(0);
+            }
+            if out.csv {
+                println!("source,name,description");
+                for e in &catalog.entries {
+                    println!(
+                        "{},{},{}",
+                        e.source.label(),
+                        e.name,
+                        ui::format::csv_escape(&e.desc)
+                    );
+                }
+                return Ok(0);
+            }
+            if catalog.entries.is_empty() {
+                println!("no catalog results for `{}`", query);
+                return Ok(0);
+            }
+            println!(
+                "{} result(s) for `{}`{}",
+                catalog.entries.len(),
+                query,
+                if catalog.live { "" } else { " (offline — curated list)" }
+            );
+            for e in &catalog.entries {
+                println!("  {:<4} {:<40} {}", e.source.label(), e.name, e.desc);
+            }
+            Ok(0)
+        }
+        cli::HubAction::Tags { model } => {
+            if model.trim().is_empty() {
+                return Err(error::KestrelError::InvalidArgument(
+                    "hub tags needs a model name (e.g. `llama3.2`, `hf.co/user/repo`)".into(),
+                ));
+            }
+            let (repo, files) = if let Some(rest) = model.strip_prefix("hf.co/").or_else(|| model.strip_prefix("hf:")) {
+                (format!("hf.co/{rest}"), hub::hf_files_cached(rest).await?)
+            } else {
+                let page = hub::model_page_cached(&model).await?;
+                (model.clone(), page.tags)
+            };
+            if files.is_empty() {
+                println!("no downloadable tags/files found for `{repo}`");
+                return Ok(0);
+            }
+            if out.json_mode() {
+                if out.jsonl {
+                    for t in &files {
+                        println!("{}", serde_json::to_string(t)?);
+                    }
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&files)?);
+                }
+                return Ok(0);
+            }
+            if out.csv {
+                println!("tag,size_bytes,ctx");
+                for t in &files {
+                    println!(
+                        "{},{},{}",
+                        t.tag,
+                        t.size_bytes,
+                        t.ctx.map(|c| c.to_string()).unwrap_or_default()
+                    );
+                }
+                return Ok(0);
+            }
+            println!("{repo} — {} variant(s):", files.len());
+            for t in &files {
+                println!(
+                    "  {:<28} {:>9}  {}",
+                    t.tag,
+                    ops::storage::human_bytes(t.size_bytes),
+                    t.ctx
+                        .map(|c| format!("{} ctx", c))
+                        .unwrap_or_default()
+                );
+            }
+            Ok(0)
+        }
+    }
+}
+
+/// `suggest` — the TUI Hub's For-You tab: catalog candidates scored against
+/// this machine (est tok/s, % VRAM, FIT, SCORE). Offline-first: falls back to
+/// the curated catalog when the registries are unreachable.
+async fn cmd_suggest(out: &cli::OutputOpts, limit: usize) -> KestrelResult<u8> {
+    let host = hw::collector().collect_lean().await?.host;
+    let entries = ops::hub::curated_catalog().entries;
+    let report = ops::hub::evaluate_suggestions(&entries, &host, 16).await?;
+    if out.json_mode() {
+        if out.jsonl {
+            for s in report.items.iter().take(limit) {
+                println!("{}", serde_json::to_string(s)?);
+            }
+        } else {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        return Ok(0);
+    }
+    if report.items.is_empty() {
+        println!("no suggestions (catalog unreachable and no offline entries fit)");
+        return Ok(3);
+    }
+    if out.csv {
+        println!("model,size_bytes,params_est_b,ctx,vram_pct,fit,gpu_tok_s,cpu_tok_s,score");
+        for s in report.items.iter().take(limit) {
+            println!(
+                "{},{},{},{},{:.0},{:?},{},{},{:.1}",
+                s.model,
+                s.size_bytes,
+                s.params_est_b,
+                s.ctx.map(|c| c.to_string()).unwrap_or_default(),
+                s.vram_pct,
+                s.fit,
+                s.gpu_tok_s.map(|v| format!("{v:.1}")).unwrap_or_default(),
+                s.cpu_tok_s,
+                s.score
+            );
+        }
+        return Ok(0);
+    }
+    println!("for this machine: {}", report.machine);
+    println!(
+        "{:<30} {:>8} {:>7} {:>6} {:>4} {:>8} {:>6}",
+        "MODEL", "SIZE", "PARAMS", "VRAM%", "FIT", "TOK/S", "SCORE"
+    );
+    for s in report.items.iter().take(limit) {
+        println!(
+            "{:<30} {:>8} {:>4.1}B {:>5.0}% {:>4} {:>8} {:>6.1}",
+            truncate(&s.model, 29),
+            ops::storage::human_bytes(s.size_bytes),
+            s.params_est_b,
+            s.vram_pct,
+            s.fit.label(),
+            s.gpu_tok_s
+                .map(|v| format!("{v:.0}"))
+                .unwrap_or_else(|| format!("{:.0} cpu", s.cpu_tok_s)),
+            s.score
+        );
+    }
+    Ok(0)
 }
 
 fn cmd_doctor(out: &cli::OutputOpts) -> KestrelResult<u8> {
@@ -1107,18 +1340,24 @@ async fn cmd_compare(cfg: &config::Config, models: &[String]) -> KestrelResult<u
                 }
             }
         }
-        let (size, quant, ctx) = match meta {
+        let (size, quant, ctx, found) = match meta {
             Some((b, q, c)) => (
                 ops::storage::human_bytes(b),
                 q.unwrap_or_else(|| "-".into()),
                 c.map(|x| x.to_string()).unwrap_or_else(|| "-".into()),
+                true,
             ),
-            None => ("-".into(), "-".into(), "-".into()),
+            None => ("-".into(), "-".into(), "-".into(), false),
+        };
+        let label = if found {
+            truncate(m, 27)
+        } else {
+            format!("{} (not found)", truncate(m, 17))
         };
         let baseline = ops::bench::load_baseline(cfg, m)?;
         println!(
             "{:<28} {:>10} {:<9} {:>8} {:>10} {:>10} {:>10}",
-            truncate(m, 27),
+            label,
             size,
             quant,
             ctx,
@@ -1148,4 +1387,57 @@ fn truncate(s: &str, n: usize) -> String {
     } else {
         format!("{}…", s.chars().take(n - 1).collect::<String>())
     }
+}
+
+/// Longest mount-point prefix for a path, from /proc/mounts (`ls --group-by
+/// drive`). Unresolvable paths (no storage path, non-unix) group as `n/a`.
+#[cfg(unix)]
+fn drive_of(path: Option<&std::path::Path>) -> String {
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::MetadataExt;
+    static CACHE: std::sync::OnceLock<BTreeMap<String, (u64, u64)>> = std::sync::OnceLock::new();
+    let mounts = CACHE.get_or_init(|| {
+        let mut map = BTreeMap::new();
+        if let Ok(text) = std::fs::read_to_string("/proc/mounts") {
+            for line in text.lines() {
+                let mut parts = line.split_whitespace();
+                let (Some(_dev), Some(mnt)) = (parts.next(), parts.next()) else { continue };
+                let Ok(meta) = std::fs::metadata(mnt) else { continue };
+                map.insert(mnt.to_string(), (meta.dev(), meta.rdev()));
+            }
+        }
+        map
+    });
+    let Some(path) = path else { return "n/a".into() };
+    // Exact device identity first (dev_t of the nearest existing ancestor).
+    let mut cur = Some(path);
+    let target_dev = loop {
+        match cur {
+            Some(p) => match std::fs::metadata(p) {
+                Ok(m) => break m.dev(),
+                Err(_) => cur = p.parent(),
+            },
+            None => return "n/a".into(),
+        }
+    };
+    let mut best: Option<(&String, bool, usize)> = None; // (mount, dev-match, len)
+    for (mnt, (dev, _)) in mounts {
+        if !path.starts_with(mnt) {
+            continue;
+        }
+        let dev_match = *dev == target_dev;
+        let len = mnt.len();
+        if best
+            .map(|(_, b_dev, b_len)| (dev_match, len) > (b_dev, b_len))
+            .unwrap_or(true)
+        {
+            best = Some((mnt, dev_match, len));
+        }
+    }
+    best.map(|(mnt, _, _)| mnt.clone()).unwrap_or_else(|| "n/a".into())
+}
+
+#[cfg(not(unix))]
+fn drive_of(_path: Option<&std::path::Path>) -> String {
+    "n/a".into()
 }

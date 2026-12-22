@@ -87,6 +87,7 @@ kestrel fit qwen35-4b:256k --ctx 131072  # will it fit? at what speed?
 # The Hub — browse registries, scored against YOUR machine
 kestrel top        # → [6] Hub → [f] For You
 #   phi3:latest   3.7B   2.2 GB   ~61 t/s GPU · 34 % VRAM   GPU   score 77
+# or from the shell: `kestrel suggest`
 ```
 
 ---
@@ -160,10 +161,14 @@ kestrel top                         # live dashboard
 kestrel ls [--unique|--all-refs]    # inventory (name, quant, size, integrity)
 kestrel inspect <model>             # header dump: arch, params, ctx, tensors
 kestrel fit <model> --ctx 32768     # <model> = ollama tag, HF-cache repo, or file path
+kestrel hub search <query>          # browse the catalogs (ollama.com + Hugging Face)
+kestrel hub tags <model>            # every downloadable variant with sizes
+kestrel suggest [--limit 20]        # For-You: models scored for THIS machine
 kestrel load <model> [--ttl 15m]    # warm it (confirm-less, explicit)
 kestrel unload <model>              # evict / SIGTERM the server
 kestrel free [--keep m]             # emergency VRAM reclaim
 kestrel pull ollama:<tag>           # stream a pull with progress
+kestrel pull hf:<user>/<repo>:<Q>   # HF gguf repos via ollama's hf.co support
 kestrel rm <model> --yes            # delete (guarded by --yes)
 kestrel providers                   # discovered backends + capabilities
 kestrel hw                          # NVML, RSS, per-PID VRAM, disks

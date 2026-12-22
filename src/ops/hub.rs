@@ -34,7 +34,7 @@ impl Source {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct HubEntry {
     /// Registry name, e.g. `gemma3` (ollama) or `author/repo` (HF).
     pub name: String,
@@ -44,7 +44,7 @@ pub struct HubEntry {
 }
 
 /// One catalog page: (query it answers, entries, fetched from live registry).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct HubCatalog {
     pub query: String,
     pub entries: Vec<HubEntry>,
@@ -52,7 +52,7 @@ pub struct HubCatalog {
 }
 
 /// One tag variant of a model page.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct TagInfo {
     /// Tag without the model name, e.g. `4b`.
     pub tag: String,
@@ -232,12 +232,19 @@ pub(crate) fn parse_hf_tree(body: &str, repo: &str) -> KestrelResult<Vec<TagInfo
         serde_json::Value::Array(a) => a,
         serde_json::Value::Object(o) => {
             // Diagnose: HF occasionally answers objects (errors/shape changes).
+            // 401 "Invalid username or password" is HF's answer for a missing
+            // or private repo, not an auth prompt — say so plainly.
             let preview: String = body.chars().take(180).collect();
             let err = o
                 .get("error")
                 .and_then(|e| e.as_str())
                 .map(str::to_string)
                 .unwrap_or_else(|| preview);
+            if err.contains("Invalid username or password") || err.contains("Access restricted") {
+                return Err(crate::error::KestrelError::Runtime(format!(
+                    "hf.co/{repo}: repo not found, private, or gated (401)"
+                )));
+            }
             return Err(crate::error::KestrelError::Runtime(format!(
                 "hf tree: unexpected response: {err}"
             )));

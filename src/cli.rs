@@ -79,7 +79,7 @@ pub enum Command {
         #[arg(long, default_value = "f16")]
         kv_quant: String,
         /// Parallel request slots
-        #[arg(long, default_value_t = 1)]
+        #[arg(long, default_value_t = 1, value_parser = clap::builder::RangedI64ValueParser::<u32>::new().range(1..=256))]
         parallel: u32,
     },
     /// Load/warm model via native adapter
@@ -178,7 +178,7 @@ pub enum Command {
         target: Option<String>,
         #[arg(short = 'f', long)]
         follow: bool,
-        #[arg(long)]
+        #[arg(long, value_parser = clap::builder::RangedI64ValueParser::<usize>::new().range(1..=1_000_000))]
         lines: Option<usize>,
     },
     /// Drivers, env vars, integrity, 0.0.0.0 security audit
@@ -195,6 +195,17 @@ pub enum Command {
     Completions {
         #[arg(value_enum)]
         shell: Shell,
+    },
+    /// Browse the model catalogs behind the TUI Hub (ollama.com + Hugging Face)
+    Hub {
+        #[command(subcommand)]
+        action: HubAction,
+    },
+    /// Ranked model suggestions for this machine — TUI Hub → For You
+    Suggest {
+        /// Max suggestions to print
+        #[arg(long, default_value_t = 20, value_parser = clap::builder::RangedI64ValueParser::<usize>::new().range(1..=40))]
+        limit: usize,
     },
     /// Manage scan paths, profiles, aliases, adapters
     #[command(subcommand)]
@@ -215,6 +226,18 @@ pub enum Command {
         #[command(subcommand)]
         action: ProxyAction,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum HubAction {
+    /// Search both catalogs (`--source` narrows: all | ollama | hf)
+    Search {
+        query: String,
+        #[arg(long, default_value = "all")]
+        source: String,
+    },
+    /// Every downloadable variant of one model (tag/file cards in the TUI)
+    Tags { model: String },
 }
 
 #[derive(Subcommand, Debug)]
@@ -272,12 +295,12 @@ pub struct LsFilters {
     pub modality: Option<String>,
     #[arg(long)]
     pub capability: Option<String>,
-    /// Minimum apparent size, e.g. `4GB`
+    /// Minimum apparent size, e.g. `4GB` (bad values are arg errors, not silent no-ops)
     #[arg(long)]
-    pub min_size: Option<String>,
+    pub min_size: Option<SizeArg>,
     /// Max VRAM footprint, e.g. `12GB`
     #[arg(long)]
-    pub max_vram: Option<String>,
+    pub max_vram: Option<SizeArg>,
     #[arg(long)]
     pub unused_days: Option<u64>,
     /// provider | family | quant | drive
@@ -289,6 +312,38 @@ pub struct LsFilters {
     /// Show every provider ref (default is unique view)
     #[arg(long)]
     pub all_refs: bool,
+}
+
+/// Human size filter value (`500MB`, `4GB`, `1.5TB`, plain bytes) so typos
+/// fail at the arg parser instead of silently matching everything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SizeArg(pub u64);
+
+impl std::str::FromStr for SizeArg {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let s = s.trim().to_uppercase();
+        let (num, mult) = if let Some(n) = s.strip_suffix("TB") {
+            (n, 1e12)
+        } else if let Some(n) = s.strip_suffix("GB") {
+            (n, 1e9)
+        } else if let Some(n) = s.strip_suffix("MB") {
+            (n, 1e6)
+        } else if let Some(n) = s.strip_suffix("KB") {
+            (n, 1e3)
+        } else {
+            (s.as_str(), 1.0)
+        };
+        let n: f64 = num
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid size `{s}` (use e.g. 500MB, 4GB, 1.5TB)"))?;
+        if !n.is_finite() || n < 0.0 {
+            return Err(format!("invalid size `{s}` (use e.g. 500MB, 4GB, 1.5TB)"));
+        }
+        Ok(Self((n * mult) as u64))
+    }
 }
 
 /// Newtype so clap can parse `1s` / `500ms` style spans.

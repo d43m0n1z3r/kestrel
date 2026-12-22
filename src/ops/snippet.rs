@@ -7,6 +7,7 @@
 use crate::config::Config;
 use crate::error::{KestrelError, KestrelResult};
 use crate::model::InstanceState;
+use crate::ops::lifecycle::ollama_base;
 use crate::providers::registry;
 
 #[derive(Debug, Default, serde::Serialize)]
@@ -124,8 +125,45 @@ pub async fn for_model(cfg: &Config, model: &str) -> KestrelResult<SnippetReport
             fields,
         });
     }
+    // Not loaded anywhere: an installed ollama tag is still servable — the
+    // server loads it on the first request. Render against the base URL.
+    for adapter in registry(cfg) {
+        let scan = match adapter.scan().await {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let Some(a) = scan.assets.iter().find(|a| {
+            a.display_name.to_lowercase().contains(&model.to_lowercase())
+                || a.provider_refs.iter().any(|r| {
+                    r.local_ref.to_lowercase().contains(&model.to_lowercase())
+                })
+        }) else {
+            continue;
+        };
+        let Some(r) = a.provider_refs.iter().find(|r| {
+            r.kind == crate::model::ProviderKind::Ollama
+        }) else {
+            continue;
+        };
+        let endpoint = scan
+            .provider
+            .as_ref()
+            .and_then(|p| p.base_urls.first().cloned())
+            .unwrap_or_else(|| ollama_base(cfg));
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert("env".to_string(), env_exports(&endpoint, &r.local_ref));
+        fields.insert("curl".to_string(), curl_snippet(&endpoint, &r.local_ref));
+        fields.insert("python".to_string(), python_snippet(&endpoint, &r.local_ref));
+        return Ok(SnippetReport {
+            summary: format!(
+                "snippets for {} at {endpoint} — NOT LOADED (ollama loads it on the first request; pre-warm with `kestrel load {}`); OPENAI_API_KEY read from env, never printed",
+                r.local_ref, r.local_ref
+            ),
+            fields,
+        });
+    }
     Err(KestrelError::ProviderUnreachable(format!(
-        "no loaded model matching `{model}` — load one first (kestrel load {model})"
+        "no installed or loaded model matching `{model}` — see `kestrel ls` (ollama-only fallback; load other providers first)"
     )))
 }
 
