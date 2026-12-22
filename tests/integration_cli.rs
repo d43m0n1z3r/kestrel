@@ -1,13 +1,6 @@
-//! Pure integration tests — reconcile, CLI parsing, exit codes, fit calculator,
-//! parsers, and the canonical model schema. No network, no GPU: everything runs
-//! against synthetic in-test fixtures (see `common::synthetic_*`).
-//!
-//! Source-module preamble mirrors `mock_providers.rs` — see
-//! `tests/fixtures/README.md` for why this exists and how to retire it.
 
 #![allow(dead_code)] // lib items this test crate never calls
 
-// The crate has a lib target — pull the real modules in as a normal dependency.
 use kestrel::{cli, error, model, ops, parsers, reconcile};
 
 mod common;
@@ -27,7 +20,6 @@ use kestrel::reconcile::reconcile;
 // Fixture builders
 // ---------------------------------------------------------------------------
 
-/// A synthetic GGUF-family disk asset (no real file needed for reconcile/fit).
 fn synthetic_asset(hash: Option<&str>) -> ModelAsset {
     ModelAsset {
         canonical_id: canonical_id(ModelFormat::Gguf, Some("qwen3"), Some("Q4_K_M"), hash),
@@ -59,7 +51,6 @@ fn synthetic_asset(hash: Option<&str>) -> ModelAsset {
     }
 }
 
-/// A synthetic live instance.
 fn synthetic_instance(id: &str) -> LoadedInstance {
     LoadedInstance {
         instance_id: id.into(),
@@ -86,12 +77,10 @@ fn synthetic_instance(id: &str) -> LoadedInstance {
 }
 
 // ---------------------------------------------------------------------------
-// Reconciliation engine
 // ---------------------------------------------------------------------------
 
 #[test]
 fn reconcile_tier1_links_instance_via_hash_suffix() {
-    // instance_id convention `provider:ref#<hash>` + asset content_hash → linked.
     let report = reconcile(
         vec![synthetic_asset(Some("cafe1234"))],
         vec![synthetic_instance("ollama:m#cafe1234")],
@@ -107,7 +96,6 @@ fn reconcile_tier1_links_instance_via_hash_suffix() {
 
 #[test]
 fn reconcile_tier2_links_instance_via_path_prefix() {
-    // Contract: instance_id "path:<path>" matches the asset's storage path.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("qwen3.gguf");
     std::fs::write(&path, b"GGUF-payload").unwrap();
@@ -132,7 +120,6 @@ fn reconcile_unmatched_instance_is_labeled_unmapped_not_duplicated() {
 }
 
 // ---------------------------------------------------------------------------
-// CLI surface
 // ---------------------------------------------------------------------------
 
 fn parse(args: &[&str]) -> Cli {
@@ -157,7 +144,6 @@ fn cli_output_modes_are_mutually_exclusive() {
         Cli::try_parse_from(["kestrel", "ls", "--json", "--csv"]).is_err(),
         "--json --csv must be a parse error"
     );
-    // --jsonl alone is valid and counts as json mode.
     let cli = parse(&["kestrel", "ls", "--jsonl"]);
     assert!(cli.output.json_mode());
 }
@@ -174,7 +160,6 @@ fn cli_fit_parses_ctx_kv_quant_and_parallel() {
         }
         other => panic!("expected Fit, got {other:?}"),
     }
-    // And the kv string round-trips through the contract parser.
     assert!(matches!(KvQuant::parse("q8_0"), Ok(KvQuant::Q8_0)));
     assert!(KvQuant::parse("bogus").is_err());
 }
@@ -185,8 +170,6 @@ fn cli_rm_yes_flag_parses_and_dry_run_is_overridable() {
     match cli.command {
         Command::Rm { model, dry_run, yes } => {
             assert_eq!(model, "m");
-            // Preview-by-default is enforced in the dispatch layer
-            // (effective_dry = dry_run || !yes), not by the flag default.
             assert!(!dry_run);
             assert!(yes, "--yes is the deletion confirmation");
         }
@@ -224,7 +207,7 @@ fn cli_completions_parse_valid_shells() {
 }
 
 // ---------------------------------------------------------------------------
-// Exit codes (SPEC §5/§6.H: 0 ok · 1 runtime · 2 args · 3 degraded · 4 unreachable · 5 oom)
+// Exit codes/§6.H: 0 ok · 1 runtime · 2 args · 3 degraded · 4 unreachable · 5 oom)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -237,7 +220,6 @@ fn error_exit_codes_match_spec_table() {
 }
 
 // ---------------------------------------------------------------------------
-// Fit calculator
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -320,7 +302,6 @@ fn parse_any_rejects_garbage_gguf_and_empty_files() {
 }
 
 // ---------------------------------------------------------------------------
-// Canonical schema
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -342,7 +323,6 @@ fn snapshot_empty_stamps_schema_version_1_0() {
     assert_eq!(snap.schema_version, "1.0");
     assert!(snap.models.is_empty() && snap.loaded.is_empty() && snap.providers.is_empty());
 
-    // And it round-trips through JSON with the version intact (the --json envelope).
     let json = serde_json::to_string(&snap).unwrap();
     assert!(json.contains(r#""schema_version":"1.0""#));
 }

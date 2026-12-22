@@ -1,7 +1,4 @@
-//! Lifecycle — provider-mediated load/unload/free + capability matrix (`SPEC.md` §6.D).
-//!
-//! All control is mediated through provider adapters discovered by the
-//! registry scan — kestrel never spawns or kills model servers itself.
+//! Lifecycle — provider-mediated load/unload/free + capability matrix.
 
 use crate::config::Config;
 use crate::error::{KestrelError, KestrelResult};
@@ -9,7 +6,6 @@ use crate::model::{LoadedInstance, ProviderKind};
 use crate::ops::storage::human_bytes;
 use crate::providers::registry;
 
-/// What one provider can do right now (capability bits → verbs).
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct ProviderVerbs {
     pub provider_id: String,
@@ -94,36 +90,24 @@ fn instance_model_names(loaded: &[LoadedInstance]) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------
-// free — emergency eviction (Ollama keep_alive: 0)
 // ---------------------------------------------------------------------------
 
-/// Ollama request body that evicts a model immediately.
-/// `keep_alive_body("m")` → `{"model":"m","keep_alive":0}`.
-/// Built as a literal (not `serde_json::json!`) so key order is guaranteed —
-/// `json!` goes through `serde_json::Map` (BTreeMap) and sorts keys.
 pub fn keep_alive_body(model: &str) -> String {
     let escaped = serde_json::to_string(model).unwrap_or_else(|_| "\"\"".to_string());
     format!("{{\"model\":{escaped},\"keep_alive\":0}}")
 }
 
-/// `free`: for every adapter exposing the UNLOAD capability, evict each loaded
-/// model of Ollama-kind providers via `POST {endpoint}/api/generate` with
-/// `keep_alive: 0`. Models whose name contains `keep` are spared. Failures are
 /// skipped (counted, never fatal). Returns the number of successful evictions.
 pub async fn unload_all() -> KestrelResult<usize> {
     unload_all_keep(None).await
 }
 
-/// `free --keep <model>`: same as [`unload_all`] but skips matching models.
 async fn unload_all_keep(keep: Option<&str>) -> KestrelResult<usize> {
     let cfg = Config::load();
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()?;
     let base = ollama_base(&cfg);
-    // Live roster comes straight from /api/ps — Ollama instances carry no
-    // per-instance endpoint_url, so a registry-scan loop would silently
-    // evict nothing (observed bug: free claimed reclaimed VRAM, evicted 0).
     let resp = client
         .get(format!("{base}/api/ps"))
         .send()
@@ -144,7 +128,7 @@ async fn unload_all_keep(keep: Option<&str>) -> KestrelResult<usize> {
         };
         if let Some(keep) = keep {
             if name.to_lowercase().contains(&keep.to_lowercase()) {
-                continue; // spared by --keep
+                continue;
             }
         }
         let ok = client
@@ -162,11 +146,6 @@ async fn unload_all_keep(keep: Option<&str>) -> KestrelResult<usize> {
     Ok(evicted)
 }
 
-/// `free [--keep M]`: pre-scan the registry, sum the VRAM of evictable
-/// instances not matching `keep`, evict everything else, and time it.
-/// Returns (reclaimable VRAM bytes, evicted count, elapsed time).
-/// `--force` is accepted by the CLI but ignored here: eviction is already
-/// unconditional (kept models are honored via `keep`).
 pub async fn free_reclaim(keep: Option<&str>) -> KestrelResult<(u64, usize, std::time::Duration)> {
     let t0 = std::time::Instant::now();
     let cfg = Config::load();
@@ -200,10 +179,8 @@ pub async fn free_reclaim(keep: Option<&str>) -> KestrelResult<(u64, usize, std:
 }
 
 // ---------------------------------------------------------------------------
-// Ollama endpoint resolution (mirrors providers/ollama.rs precedence)
 // ---------------------------------------------------------------------------
 
-/// Add scheme + default port when missing (`127.0.0.1` → `http://127.0.0.1:11434`).
 fn normalize_host(h: &str) -> String {
     let with_scheme = if h.starts_with("http://") || h.starts_with("https://") {
         h.to_string()
@@ -224,7 +201,7 @@ fn normalize_host(h: &str) -> String {
 
 const DEFAULT_OLLAMA_PORT: u16 = 11434;
 
-/// Ollama base URL: config host > `OLLAMA_HOST` > default (SPEC §5).
+/// Ollama base URL: config host > `OLLAMA_HOST` > default.
 pub fn ollama_base(cfg: &Config) -> String {
     let raw = cfg
         .providers
@@ -236,9 +213,6 @@ pub fn ollama_base(cfg: &Config) -> String {
     normalize_host(&raw)
 }
 
-/// Build the `POST /api/generate` load body. Literal-built (not `json!`) so key
-/// order is stable and omitted fields stay absent (Ollama's provider-default
-/// keep_alive applies when the key is missing).
 pub fn load_body(model: &str, keep_alive_secs: Option<u64>, ctx: Option<u64>) -> String {
     let escaped = serde_json::to_string(model).unwrap_or_else(|_| "\"\"".to_string());
     let mut s = format!("{{\"model\":{escaped}");
@@ -252,8 +226,6 @@ pub fn load_body(model: &str, keep_alive_secs: Option<u64>, ctx: Option<u64>) ->
     s
 }
 
-/// Parse an idle TTL like `15m` / `300s` / `2h` / `1d` / `0` into seconds.
-/// Bare numbers are seconds; `0` means "evict immediately".
 pub fn parse_ttl(s: &str) -> KestrelResult<u64> {
     let s = s.trim();
     let split = s
@@ -277,17 +249,12 @@ pub fn parse_ttl(s: &str) -> KestrelResult<u64> {
     Ok(secs)
 }
 
-/// Which route a `load`/`unload` request takes.
 enum Route {
     Ollama,
-    /// llama.cpp: `model` carries the GGUF path (load spawns `llama-server`).
     LlamaCpp,
     Unsupported(String),
 }
 
-/// Resolve the provider route for a model reference: explicit `--provider`,
-/// else ollama tag convention (`name:tag` contains `:`), else a registry scan
-/// for the first Running provider whose assets/instances contain the model.
 async fn resolve_route(cfg: &Config, provider: Option<&str>, model: &str) -> KestrelResult<Route> {
     if let Some(p) = provider {
         return Ok(match p {
@@ -299,7 +266,6 @@ async fn resolve_route(cfg: &Config, provider: Option<&str>, model: &str) -> Kes
         });
     }
     if model.contains(':') {
-        // Ollama tag convention — EXCEPT filesystem paths with a drive/colon
         // shape (`/path:x` never happens; windows drive letters aside).
         if !model.starts_with('/') {
             return Ok(Route::Ollama);
@@ -355,12 +321,9 @@ fn instance_matches(i: &LoadedInstance, needle: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// load / unload / pull / delete — ollama native control plane
 // ---------------------------------------------------------------------------
 
-/// `load <model>`: warm a model into memory. Ollama route: `POST /api/generate`
-/// with an empty prompt (side effect: load) + `keep_alive` seconds from `--ttl`.
-/// Non-ollama routes report `UnsupportedByProvider` (SPEC §5 — never silent).
+/// Non-ollama routes report `UnsupportedByProvider` — never silent).
 pub async fn load_model(
     cfg: &Config,
     provider: Option<&str>,
@@ -374,7 +337,7 @@ pub async fn load_model(
         Route::Ollama => {
             let keep_alive = match ttl {
                 Some(t) => Some(parse_ttl(t)?),
-                None => None, // omit → provider default
+                None => None,
             };
             let base = ollama_base(cfg);
             let url = format!("{base}/api/generate");
@@ -411,11 +374,8 @@ pub async fn load_model(
 
 
 // ---------------------------------------------------------------------------
-// llama.cpp native control plane (llama-server process management)
 // ---------------------------------------------------------------------------
 
-/// Locate a usable `llama-server` binary: PATH first, then the common
-/// ~/.local/share/llama-cpp/<build>/ install layout.
 fn find_llama_server() -> Option<std::path::PathBuf> {
     if let Ok(path) = which_llama_server() {
         return Some(path);
@@ -452,11 +412,6 @@ fn which_llama_server() -> Result<std::path::PathBuf, ()> {
     Err(())
 }
 
-/// Pick a port for a new llama-server: configured ports first, then 9931,
-/// then a genuinely free ephemeral port. Never returns a busy port (observed
-/// live: with 9931 held by a running server and 8080 by another service, the
-/// old fallback spawned onto 9931 → bind error → instant death that surfaced
-/// as "nothing happens").
 async fn pick_llama_port(cfg: &Config) -> KestrelResult<u16> {
     let configured = cfg
         .providers
@@ -474,8 +429,6 @@ async fn pick_llama_port(cfg: &Config) -> KestrelResult<u16> {
             return Ok(port);
         }
     }
-    // All candidates busy: let the OS hand out a free ephemeral port. The
-    // instance is still discovered afterwards (listening-port scan).
     if let Ok(l) = std::net::TcpListener::bind(("127.0.0.1", 0)) {
         if let Ok(addr) = l.local_addr() {
             return Ok(addr.port());
@@ -486,13 +439,10 @@ async fn pick_llama_port(cfg: &Config) -> KestrelResult<u16> {
     ))
 }
 
-/// Authoritative busy check: a test bind beats any /proc snapshot (ports can
-/// be taken between a scan and the spawn).
 fn free_to_bind(port: u16) -> bool {
     std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
 }
 
-/// Last error line of a captured llama-server log — why a spawn died.
 fn server_error_reason(log: &str) -> Option<String> {
     log.lines()
         .rev()
@@ -500,9 +450,6 @@ fn server_error_reason(log: &str) -> Option<String> {
         .map(|l| l.trim().to_string())
 }
 
-/// `load` for llama.cpp: spawn a detached `llama-server -m <path>` on a free
-/// configured port. If an instance for this path is already Ready, report that
-/// instead of double-spawning.
 async fn llama_cpp_load(cfg: &Config, model_path: &str, ctx: Option<u64>) -> KestrelResult<String> {
     let path = std::path::Path::new(model_path);
     if !path.is_file() {
@@ -510,7 +457,6 @@ async fn llama_cpp_load(cfg: &Config, model_path: &str, ctx: Option<u64>) -> Kes
             "llama.cpp load: `{model_path}` is not a file"
         )));
     }
-    // Already loaded?
     let mut others = 0usize;
     for adapter in registry(cfg) {
         let scan = match adapter.scan().await {
@@ -544,7 +490,6 @@ async fn llama_cpp_load(cfg: &Config, model_path: &str, ctx: Option<u64>) -> Kes
     }
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null());
-    // stderr → kestrel's state dir: server logs are always saved on disk and
     // tailable via `kestrel logs` / the TUI Logs tab (never /dev/null).
     match std::fs::OpenOptions::new()
         .create(true)
@@ -558,10 +503,6 @@ async fn llama_cpp_load(cfg: &Config, model_path: &str, ctx: Option<u64>) -> Kes
             cmd.stderr(std::process::Stdio::null());
         }
     }
-    // llama.cpp dlopen()s its GPU backends (libggml-cuda.so …) at startup.
-    // Make sure the build directory is on LD_LIBRARY_PATH, otherwise a
-    // CUDA-capable build silently falls back to CPU-only (observed live:
-    // respawned server ran CPU-only, ~6 GB RSS, 0 B VRAM).
     if let Some(parent) = exe.parent() {
         let mut ld = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
         let dir = parent.to_string_lossy().into_owned();
@@ -573,15 +514,11 @@ async fn llama_cpp_load(cfg: &Config, model_path: &str, ctx: Option<u64>) -> Kes
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
-        cmd.process_group(0); // detached: survives the CLI exit, like ollama models
+        cmd.process_group(0);
     }
     let mut child = cmd
         .spawn()
         .map_err(|e| KestrelError::Runtime(format!("spawn llama-server: {e}")))?;
-    // Liveness gate: llama-server binds its HTTP socket in well under a
-    // second — a spawn that dies (port taken in a race, bad flags) used to
-    // surface as a false "started … warming up" and then nothing. Wait
-    // briefly and tell the truth, with the reason from its captured stderr.
     tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
     match child.try_wait() {
         Ok(Some(status)) => {
@@ -619,8 +556,6 @@ async fn llama_cpp_load(cfg: &Config, model_path: &str, ctx: Option<u64>) -> Kes
     ))
 }
 
-/// `unload <model> [--provider P]`: evict matching ollama models via
-/// `POST /api/generate` with `keep_alive: 0`. Returns the eviction count.
 pub async fn unload_model(
     cfg: &Config,
     model: &str,
@@ -633,9 +568,6 @@ pub async fn unload_model(
             )));
         }
     }
-    // llama.cpp route: the loaded instance carries a PID — SIGTERM it.
-    // (llama.cpp keeps weights resident until the process exits; there is no
-    // keep_alive knob, so "unload" means stopping the server process.)
     if provider_filter.map_or(true, |p| p == "llama_cpp" || p == "llama.cpp") {
         let mut terminated = 0usize;
         for adapter in registry(cfg) {
@@ -671,8 +603,6 @@ pub async fn unload_model(
         if terminated > 0 || provider_filter.is_some() {
             return Ok(terminated);
         }
-        // Nothing matched via the registry: fall through to the ollama route,
-        // which will simply report 0 evictions for an unknown model.
     }
 
     let base = ollama_base(cfg);
@@ -722,10 +652,7 @@ pub async fn unload_model(
     Ok(evicted)
 }
 
-/// `pull ollama:<tag>`: stream `POST /api/pull` NDJSON progress lines, calling
-/// `report` with each `status` (+ percent when known). Returns the total
 /// transfer size in bytes (0 when the server never reported a total).
-/// The TUI passes a flash-updating reporter; the CLI prints `\r` lines.
 pub async fn pull_ollama_progress(
     cfg: &Config,
     tag: &str,
@@ -733,8 +660,6 @@ pub async fn pull_ollama_progress(
 ) -> KestrelResult<u64> {
     let base = ollama_base(cfg);
     // NOTE: no whole-request timeout — a multi-GB pull legitimately runs for
-    // minutes; reqwest's total timeout would abort mid-stream (observed as
-    // "error decoding response body" at ~30 s). Connect timeout still applies.
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(5))
         .build()?;
@@ -772,7 +697,6 @@ pub async fn pull_ollama_progress(
             if let Some(t) = t {
                 total = total.max(t);
             }
-            // Error payloads surface as {"error": "..."} lines.
             if let Some(err) = v["error"].as_str() {
                 return Err(KestrelError::ProviderUnreachable(format!(
                     "pull `{tag}` failed: {err}"
@@ -788,7 +712,6 @@ pub async fn pull_ollama_progress(
     Ok(total)
 }
 
-/// `pull ollama:<tag>` (CLI): progress as in-place `\r` lines on stdout.
 pub async fn pull_ollama(cfg: &Config, tag: &str) -> KestrelResult<u64> {
     use std::io::Write;
     let total = pull_ollama_progress(cfg, tag, &|line| {
@@ -800,10 +723,6 @@ pub async fn pull_ollama(cfg: &Config, tag: &str) -> KestrelResult<u64> {
     Ok(total)
 }
 
-/// Delete an inventory target — the TUI `D` verb after its confirm press.
-/// Ollama tags go through `DELETE /api/delete`; filesystem paths (loose
-/// GGUFs) are unlinked. The caller is responsible for the two-press
-/// confirmation; this function is the irreversible part.
 pub async fn delete_target(cfg: &Config, target: &str) -> KestrelResult<String> {
     if target.starts_with('/') {
         let p = std::path::Path::new(target);
@@ -822,7 +741,6 @@ pub async fn delete_target(cfg: &Config, target: &str) -> KestrelResult<String> 
     }
 }
 
-/// `rm <model>` (ollama refs): `DELETE /api/delete {"model": tag}`.
 pub async fn ollama_delete(cfg: &Config, tag: &str) -> KestrelResult<()> {    let base = ollama_base(cfg);
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
@@ -848,21 +766,15 @@ pub async fn ollama_delete(cfg: &Config, tag: &str) -> KestrelResult<()> {    le
 }
 
 // ---------------------------------------------------------------------------
-// free — emergency eviction (Ollama keep_alive: 0)
 // ---------------------------------------------------------------------------
 
-/// `start|stop|restart <provider>`: kestrel does not yet keep a tracked
-/// subprocess table (SPEC §6.D "manage tracked subprocesses or OS services"),
-/// so these verbs report `UnsupportedByProvider` with a clear message instead
-/// of guessing at systemd units or killing arbitrary PIDs. Once the daemon
-/// (phase-3, `feature = "daemon"`) tracks spawned servers, this routes there.
+/// subprocess table "manage tracked subprocesses or OS services"),
 pub fn service_control(provider: &str, verb: &str) -> KestrelResult<()> {
     Err(KestrelError::UnsupportedByProvider(format!(
         "{verb} {provider}: no tracked subprocess table yet"
     )))
 }
 
-// Tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]

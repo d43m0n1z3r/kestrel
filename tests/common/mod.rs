@@ -1,41 +1,23 @@
 //! Shared test infrastructure — dependency-free mock HTTP server + fixture helpers.
-//!
-//! No external crates beyond `tempfile` (a dev-dependency). The mock server is a
-//! plain `std::net::TcpListener` on `127.0.0.1:0` (ephemeral, loopback-only — no
-//! real network) driven by a spawned thread, so it works inside `#[tokio::test]`
-//! without blocking the async runtime.
-//!
-//! Included source modules resolve `crate::` paths against the *test crate root*;
-//! see the preamble in `mock_providers.rs` / `integration_cli.rs` and
-//! `tests/fixtures/README.md` for how that wiring works.
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
 
-/// One canned response: (method, path, status, body).
 pub type Route = (&'static str, &'static str, u16, String);
 
-/// Minimal HTTP/1.1 mock server. Every request not matching a route gets a 404.
-/// `Connection: close` is always sent, so each request uses its own connection.
-///
-/// Dropping the server signals the accept loop to stop; the OS closes the socket.
 pub struct MockServer {
-    /// Ephemeral loopback address, e.g. `127.0.0.1:41234`.
     pub addr: SocketAddr,
     shutdown: Sender<()>,
 }
 
 impl MockServer {
-    /// Bind an ephemeral port and serve `routes` until dropped.
     pub fn start(routes: Vec<Route>) -> MockServer {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server on 127.0.0.1:0");
         let addr = listener.local_addr().expect("mock server local_addr");
         let (tx, rx) = mpsc::channel::<()>();
 
-        // Routes are shared with the worker thread by value (owned Strings so
-        // the test's `&'static str` literals don't constrain lifetimes).
         let owned: Vec<(String, String, u16, String)> = routes
             .into_iter()
             .map(|(m, p, s, b)| (m.to_ascii_uppercase(), p.to_string(), s, b))
@@ -44,7 +26,6 @@ impl MockServer {
         std::thread::spawn(move || {
             let _ = listener.set_nonblocking(true);
             loop {
-                // Shutdown signal (also fires on Sender drop).
                 if rx.try_recv().is_ok() {
                     break;
                 }
@@ -61,9 +42,6 @@ impl MockServer {
         MockServer { addr, shutdown: tx }
     }
 
-    /// Full base URL for a request path, e.g. `http://127.0.0.1:41234/api/tags`.
-    /// With an empty path this yields the bare origin (no trailing slash), the
-    /// canonical form adapters expect for `providers.<name>.host`.
     pub fn url(&self, path: &str) -> String {
         if path.is_empty() {
             return format!("http://{}", self.addr);
@@ -75,12 +53,10 @@ impl MockServer {
 
 impl Drop for MockServer {
     fn drop(&mut self) {
-        // If the worker is blocked in try_recv/sleep it sees this within ~2 ms.
         let _ = self.shutdown.send(());
     }
 }
 
-/// Serve exactly one request-response cycle, then close the connection.
 fn handle_connection(mut stream: TcpStream, routes: &[(String, String, u16, String)]) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_nodelay(true);
@@ -97,10 +73,10 @@ fn handle_connection(mut stream: TcpStream, routes: &[(String, String, u16, Stri
                     break pos;
                 }
                 if buf.len() > 64 * 1024 {
-                    break buf.len(); // absurd head; bail out below with a 400-ish path
+                    break buf.len();
                 }
             }
-            Err(_) => return, // timeout / reset — nothing sensible to answer
+            Err(_) => return,
         }
     };
 
@@ -109,7 +85,6 @@ fn handle_connection(mut stream: TcpStream, routes: &[(String, String, u16, Stri
     let request_line = lines.next().unwrap_or("");
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_ascii_uppercase();
-    // Request path only; drop any query string before route matching.
     let path = parts
         .next()
         .unwrap_or("/")
@@ -193,8 +168,6 @@ fn reason_phrase(status: u16) -> &'static str {
 // Fixture helpers
 // ---------------------------------------------------------------------------
 
-/// Write a synthetic model file into a fresh temp dir. Returns the dir (keep it
-/// alive for the file to remain) and the file path inside it.
 pub fn temp_model_file(name: &str, contents: &[u8]) -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::tempdir().expect("create temp dir for fixture");
     let path = dir.path().join(name);
@@ -202,27 +175,23 @@ pub fn temp_model_file(name: &str, contents: &[u8]) -> (tempfile::TempDir, std::
     (dir, path)
 }
 
-/// Minimal but *valid* GGUF v3 header bytes (magic + version + tensor count +
-/// metadata KV pairs). `meta` entries are (key, value) where the value is either
-/// a `String` (GGUF type 8) or a `u64` (GGUF type 10) — enough for every field
-/// the zero-load parser reads. No tensor data follows the header.
 pub fn synthetic_gguf(meta: &[(&str, GgufValue)]) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(b"GGUF"); // magic
-    out.extend_from_slice(&3u32.to_le_bytes()); // version
-    out.extend_from_slice(&0u64.to_le_bytes()); // tensor_count
-    out.extend_from_slice(&(meta.len() as u64).to_le_bytes()); // kv_count
+    out.extend_from_slice(b"GGUF");
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&(meta.len() as u64).to_le_bytes());
     for (key, value) in meta {
         out.extend_from_slice(&(key.len() as u64).to_le_bytes());
         out.extend_from_slice(key.as_bytes());
         match value {
             GgufValue::Str(s) => {
-                out.extend_from_slice(&8u32.to_le_bytes()); // type: string
+                out.extend_from_slice(&8u32.to_le_bytes());
                 out.extend_from_slice(&(s.len() as u64).to_le_bytes());
                 out.extend_from_slice(s.as_bytes());
             }
             GgufValue::U64(v) => {
-                out.extend_from_slice(&10u32.to_le_bytes()); // type: uint64
+                out.extend_from_slice(&10u32.to_le_bytes());
                 out.extend_from_slice(&v.to_le_bytes());
             }
         }
@@ -230,15 +199,12 @@ pub fn synthetic_gguf(meta: &[(&str, GgufValue)]) -> Vec<u8> {
     out
 }
 
-/// Value kinds supported by [`synthetic_gguf`].
 #[derive(Debug, Clone)]
 pub enum GgufValue {
     Str(String),
     U64(u64),
 }
 
-/// Minimal valid safetensors bytes: 8-byte LE header length + JSON header +
-/// payload. `tensors` is (name, dtype, shape); offsets are assigned sequentially.
 pub fn synthetic_safetensors(tensors: &[(&str, &str, &[u64])]) -> Vec<u8> {
     use serde_json::json;
 
@@ -246,7 +212,7 @@ pub fn synthetic_safetensors(tensors: &[(&str, &str, &[u64])]) -> Vec<u8> {
     let mut header = serde_json::Map::new();
     for (name, dtype, shape) in tensors {
         let numel: u64 = shape.iter().product();
-        let (start, end) = (offset, offset + numel * 4); // assume 4-byte dtypes
+        let (start, end) = (offset, offset + numel * 4);
         offset = end;
         header.insert(
             (*name).to_string(),
@@ -258,7 +224,7 @@ pub fn synthetic_safetensors(tensors: &[(&str, &str, &[u64])]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&(json.len() as u64).to_le_bytes());
     out.extend_from_slice(&json);
-    out.extend(vec![0u8; offset as usize]); // zeroed payload
+    out.extend(vec![0u8; offset as usize]);
     out
 }
 
@@ -270,7 +236,6 @@ mod tests {
     fn mock_server_answers_routes_and_404() {
         let server = MockServer::start(vec![("GET", "/ping", 200, "{\"ok\":true}".to_string())]);
 
-        // Raw std HTTP client — keeps this module dependency-free.
         let mut stream = TcpStream::connect(server.addr).expect("connect");
         stream
             .write_all(b"GET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
@@ -280,7 +245,6 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 200 OK"));
         assert!(resp.contains("{\"ok\":true}"));
 
-        // Unknown path → 404.
         let mut stream = TcpStream::connect(server.addr).expect("connect");
         stream.write_all(b"GET /nope HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
         let mut resp = String::new();

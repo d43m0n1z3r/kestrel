@@ -1,10 +1,4 @@
-//! llama.cpp `llama-server` adapter — `SPEC.md` §5.
-//!
-//! Live: `/health` (200 ready, 503 loading), `/props`, `/v1/models`, `/slots`
-//! on configured ports (default 9931 + 8080) plus `/proc`-discovered ports.
-//! Disk: model files from `-m/--model` cmdline args of running servers.
-//! instance_id conventions (reconcile.rs): `path:<model path>` for tier-2
-//! matching, `llama_cpp:<port>` for port-only instances.
+//! llama.cpp `llama-server` adapter
 
 use crate::config::Config;
 use crate::error::KestrelResult;
@@ -20,12 +14,6 @@ use std::time::Duration;
 pub const DEFAULT_PORTS: &[u16] = &[9931, 8080];
 const HTTP_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Ollama stores its weights as content-addressed blobs named
-/// `sha256-<64 hex>`. Its runner workers are llama.cpp-derived and answer
-/// `/health` + `/props` on ephemeral ports — probed blind, they surfaced as
-/// phantom llama.cpp instances (observed live: loading an ollama model
-/// produced an extra `sha256-5d89…` row that died with it). Any such file is
-/// ollama-managed: the ollama adapter already reports it via /api/ps.
 fn is_ollama_blob(model_path: &str) -> bool {
     std::path::Path::new(model_path)
         .file_name()
@@ -63,7 +51,6 @@ impl LlamaCppAdapter {
             .map_err(|e| crate::error::KestrelError::Runtime(format!("http client: {e}")))
     }
 
-    /// Probe one port: /health → /props → /v1/models → /slots.
     async fn probe_port(
         &self,
         client: &reqwest::Client,
@@ -73,17 +60,15 @@ impl LlamaCppAdapter {
         let base = format!("http://127.0.0.1:{port}");
         let health = client.get(format!("{base}/health")).send().await.ok()?;
         if !health.status().is_success() {
-            // 503 = loading (SPEC §5) — still a live instance.
+            // 503 = loading — still a live instance.
             let state = if health.status().as_u16() == 503 {
                 InstanceState::Loading
             } else {
-                return None; // 404/401/etc: not a llama-server on this port
+                return None;
             };
             return Some(self.instance(base, port, state, None, None, None, pid));
         }
 
-        // /props (model path + context) and /slots run concurrently — both
-        // only matter once /health said "llama-server".
         let props_fut = async {
             match client.get(format!("{base}/props")).send().await {
                 Ok(r) if r.status().is_success() => r.json::<serde_json::Value>().await.ok(),
@@ -102,14 +87,9 @@ impl LlamaCppAdapter {
             .and_then(|p| p.get("model_path").or_else(|| p.get("model")))
             .and_then(|v| v.as_str())
             .map(str::to_string);
-        // Phantom filter (observed: any loopback service answering `/health`
-        // 200 got reported as a llama-server). A real llama-server exposes
-        // model identity via `/props` — require it.
         let Some(model_path) = model_path else {
             return None;
         };
-        // Ollama runner workers (llama.cpp-derived) expose /props with their
-        // blob path — those models belong to the ollama adapter.
         if is_ollama_blob(&model_path) {
             return None;
         }
@@ -122,7 +102,6 @@ impl LlamaCppAdapter {
                 .and_then(|v| v.as_u64())
         });
 
-        // /slots (may 404 when --slots not enabled)
         let slots: Option<(u32, u32)> = slots_raw
             .and_then(|v| v.as_array().cloned())
         .map(|arr| {
@@ -153,8 +132,6 @@ impl LlamaCppAdapter {
             Some(p) => format!("path:{p}"),
             None => format!("llama_cpp:{port}"),
         };
-        // VRAM attribution from NVML per-process accounting (observed gap:
-        // llama.cpp rows showed 0B while the server actually held ~4 GB).
         let mut vram_bytes = 0u64;
         let mut gpu_indices: Vec<u32> = Vec::new();
         if let Some(pid) = pid {
@@ -166,7 +143,7 @@ impl LlamaCppAdapter {
         LoadedInstance {
             instance_id,
             provider_id: format!("llama_cpp:{port}"),
-            model_asset_id: None, // reconcile.rs links via path/hash
+            model_asset_id: None,
             pid,
             state,
             vram_bytes,
@@ -197,11 +174,6 @@ impl ProviderAdapter for LlamaCppAdapter {
     async fn scan(&self) -> KestrelResult<ProviderScan> {
         let timing = std::env::var_os("KESTREL_TIMING").is_some();
         let t0 = std::time::Instant::now();
-        // Ports owned by ollama processes (server or runner children) belong
-        // to the ollama adapter — probing them blind reported phantom
-        // llama.cpp instances. Same-user processes are attributable via
-        // /proc/<pid>/fd; cross-user ones fall back to the blob-name filter
-        // in probe_port.
         let ollama_ports: std::collections::HashSet<u16> = {
             let owners = discover::socket_inode_owners();
             discover::scan_listening_ports()
@@ -214,8 +186,7 @@ impl ProviderAdapter for LlamaCppAdapter {
                 })
                 .collect()
         };
-        // Probe order: user-configured ports first (authoritative), then
-        // /proc-discovered extras (SPEC §5 non-default port discovery).
+        // /proc-discovered extras non-default port discovery).
         let mut ordered: Vec<u16> = self.ports.clone();
         if let Ok(procs) = discover::scan_processes() {
             for p in procs.iter().filter(|p| p.exe_hint.contains("llama")) {
@@ -236,14 +207,13 @@ impl ProviderAdapter for LlamaCppAdapter {
                 }
             }
         }
-        // Cap total probes (SPEC §5). All ports probed concurrently: wall time
-        // is one probe, not the sum (perf target SPEC §2).
+        // Cap total probes. All ports probed concurrently: wall time
+        // is one probe, not the sum (perf target.
         ordered.truncate(16);
         if timing {
             eprintln!("[timing] llama_cpp discover: {:?} ports={:?}", t0.elapsed(), ordered);
         }
 
-        // pid-per-port from /proc: enables VRAM attribution + stop support.
         let pid_by_port: std::collections::HashMap<u16, u32> = discover::scan_processes()
             .unwrap_or_default()
             .into_iter()
@@ -272,8 +242,6 @@ impl ProviderAdapter for LlamaCppAdapter {
                 probed.push(pair);
             }
         }
-        // Keep config-first ordering semantics (position in `ordered`), not
-        // raw port numbers — user-configured endpoints stay authoritative.
         let rank: std::collections::HashMap<u16, usize> =
             ordered.iter().enumerate().map(|(i, p)| (*p, i)).collect();
         probed.sort_by_key(|(p, _)| rank.get(p).copied().unwrap_or(usize::MAX));
@@ -283,7 +251,6 @@ impl ProviderAdapter for LlamaCppAdapter {
 
         for (port, inst) in probed {
             if let Some(inst) = inst {
-                // Disk truth from the running process's -m path.
                 if let Some(path) = inst
                     .instance_id
                     .strip_prefix("path:")
@@ -349,7 +316,6 @@ impl ProviderAdapter for LlamaCppAdapter {
     }
 }
 
-/// Degrade gracefully: minimal asset from path + size when header parsing fails.
 fn minimal_asset(path: &std::path::Path, bytes: u64) -> ModelAsset {
     let quantization = path
         .file_name()
@@ -450,7 +416,6 @@ mod tests {
 
     #[test]
     fn ollama_blobs_are_filtered() {
-        // Real ollama blob layout (observed phantom: sha256-5d89fb9600b8ffa8…)
         assert!(is_ollama_blob(
             "/usr/share/ollama/.ollama/models/blobs/sha256-5d89fb9600b8ffa82a5291abcdef0123456789abcdef0123456789abcdef0123"
         ));

@@ -1,14 +1,4 @@
-//! Declarative TOML + executable JSON plugins (`~/.config/kestrel/adapters/*.toml`).
-//!
-//! Two modes per `CustomAdapter`:
-//! - `command`: spawn an executable (5s timeout), parse its stdout JSON
-//!   leniently: `{ provider: {...}, models: [...], loaded: [...] }` (SPEC §7).
-//! - `base_url`: HTTP-poll `models_endpoint` (default `/v1/models`) for
-//!   loaded model ids and `health_endpoint` for liveness.
-//!
-//! `api_key_env` names an env var whose value is attached as
-//! `Authorization: Bearer …` — the value is never logged or echoed.
-//! Adapter failures are isolated: one broken adapter must not sink the rest.
+//! Custom adapters: declarative TOML endpoints or executable plugins returning canonical JSON.
 
 use crate::config::{Config, CustomAdapter};
 use crate::error::{KestrelError, KestrelResult};
@@ -33,8 +23,6 @@ impl CustomAdapterSet {
     }
 }
 
-/// Lenient plugin payload parse: every section is optional and individually
-/// skippable if malformed. Never surfaces the raw payload in errors.
 pub(crate) fn parse_plugin_payload(
     text: &str,
     fallback_id: &str,
@@ -110,7 +98,6 @@ fn adapter_dialect(a: &CustomAdapter) -> ApiDialect {
     }
 }
 
-/// Bearer key from the configured env var *name*. Returns None silently when
 /// unset — the value never appears in output or errors.
 fn bearer_key(a: &CustomAdapter) -> Option<String> {
     a.api_key_env
@@ -129,7 +116,6 @@ fn models_url(a: &CustomAdapter) -> String {
     format!("{base}/{}", endpoint.trim_start_matches('/'))
 }
 
-/// Execute-mode scan: spawn command, parse lenient JSON from stdout.
 async fn scan_command(a: &CustomAdapter) -> KestrelResult<(Option<Provider>, Vec<ModelAsset>, Vec<LoadedInstance>)> {
     let mut parts = a
         .command
@@ -155,7 +141,6 @@ async fn scan_command(a: &CustomAdapter) -> KestrelResult<(Option<Provider>, Vec
             KestrelError::Runtime(format!("custom adapter '{}': cannot spawn: {e}", a.id))
         })?;
 
-    // 5s hard timeout; kill_on_drop ensures the child dies with the future.
     let output = match tokio::time::timeout(Duration::from_secs(5), child.wait_with_output()).await
     {
         Err(_) => {
@@ -186,7 +171,6 @@ async fn scan_command(a: &CustomAdapter) -> KestrelResult<(Option<Provider>, Vec
     Ok(parse_plugin_payload(&stdout, &a.id))
 }
 
-/// HTTP-mode scan: models_endpoint for ids, health_endpoint for liveness.
 async fn scan_http(a: &CustomAdapter) -> KestrelResult<ProviderScan> {
     let base = a.base_url.trim_end_matches('/').to_string();
     let http = http_client()?;
@@ -221,7 +205,6 @@ async fn scan_http(a: &CustomAdapter) -> KestrelResult<ProviderScan> {
         Vec::new()
     };
 
-    // Health gate refines status: 200 = Running, 503 = Degraded (loading).
     let mut status = ProviderStatus::Running;
     if let Some(h) = a.health_endpoint.as_deref().filter(|h| !h.is_empty()) {
         let url = format!("{base}/{}", h.trim_start_matches('/'));
@@ -288,7 +271,6 @@ fn http_provider(a: &CustomAdapter, base: &str, status: ProviderStatus) -> Provi
     }
 }
 
-/// Disk-only scan for `extra_model_dirs` on adapters with neither command nor base_url.
 fn scan_disk_only(a: &CustomAdapter) -> ProviderScan {
     let mut assets = Vec::new();
     let mut budget: usize = 2000;
@@ -325,9 +307,6 @@ impl ProviderAdapter for CustomAdapterSet {
     }
 
     async fn scan(&self) -> KestrelResult<ProviderScan> {
-        // Failures are isolated per adapter: successes always aggregate; only
-        // when *every* adapter fails does the first error surface (main.rs
-        // collect_snapshot then records it as a warning).
         let mut provider: Option<Provider> = None;
         let mut assets: Vec<ModelAsset> = Vec::new();
         let mut loaded: Vec<LoadedInstance> = Vec::new();
@@ -351,7 +330,6 @@ impl ProviderAdapter for CustomAdapterSet {
             } else if !a.extra_model_dirs.is_empty() {
                 Ok(scan_disk_only(a))
             } else {
-                // Nothing configured for this adapter — skip silently.
                 Ok(ProviderScan::default())
             };
 
@@ -387,8 +365,7 @@ impl ProviderAdapter for CustomAdapterSet {
 mod tests {
     use super::*;
 
-    /// Full canonical LoadedInstance JSON — the plugin contract (SPEC §7) sends
-    /// complete objects; entries missing required fields are skipped leniently.
+    /// Full canonical LoadedInstance JSON — the plugin contract sends
     fn full_instance_json(id: &str) -> String {
         format!(
             r#"{{
@@ -404,7 +381,6 @@ mod tests {
         )
     }
 
-    /// Full canonical ModelAsset JSON (all fields, no serde defaults).
     fn full_asset_json(id: &str) -> String {
         format!(
             r#"{{
@@ -441,7 +417,6 @@ mod tests {
 
     #[test]
     fn lenient_parse_defaults_missing_provider_fields() {
-        // provider object present but without id → falls back to adapter id.
         let (provider, models, loaded) = parse_plugin_payload(r#"{"provider":{}}"#, "myadapter");
         assert_eq!(provider.unwrap().id, "myadapter");
         assert!(models.is_empty());
@@ -522,7 +497,6 @@ mod tests {
             api_key_env: Some("KESTREL_TEST_PLUGIN_KEY".into()),
             ..Default::default()
         };
-        // Unset env var → no key, no error.
         assert_eq!(bearer_key(&a), None);
         // The adapter config only ever carries the NAME, never a value.
         assert!(serde_json::to_string(&a).unwrap().contains("KESTREL_TEST_PLUGIN_KEY"));

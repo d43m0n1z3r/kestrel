@@ -1,14 +1,4 @@
-//! Hub — browse and search models available from the connected registry
-//! (ollama.com's server-rendered directory), plus machine-based suggestions.
-//!
-//! - `search()`        → `https://ollama.com/search?q=<query>` / `/library`
-//! - `model_page()`    → `https://ollama.com/library/<name>`: description,
-//!   capability chips, and every tag with size / context / modalities.
-//! - `evaluate_suggestions()` → scores catalog tags against this machine
-//!   (GPU / CPU / RAM / disk) with (est) tok/s, %VRAM and a composite score.
-//!
-//! No regex dependency — plain string scanning. All network calls are
-//! best-effort with short timeouts; failures degrade to the curated list.
+//! Hub catalogs: ollama.com + Hugging Face search, model/tag pages, machine-fit suggestions.
 
 use crate::error::KestrelResult;
 use crate::model::HostInfo;
@@ -36,14 +26,11 @@ impl Source {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct HubEntry {
-    /// Registry name, e.g. `gemma3` (ollama) or `author/repo` (HF).
     pub name: String,
-    /// One-line description from the directory page (may be empty).
     pub desc: String,
     pub source: Source,
 }
 
-/// One catalog page: (query it answers, entries, fetched from live registry).
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct HubCatalog {
     pub query: String,
@@ -51,34 +38,25 @@ pub struct HubCatalog {
     pub live: bool,
 }
 
-/// One tag variant of a model page.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct TagInfo {
-    /// Tag without the model name, e.g. `4b`.
     pub tag: String,
-    /// Download size in bytes (from the page's `3.4GB` label).
     pub size_bytes: u64,
-    /// Native context window parsed from the page (`128K` → 131072).
     pub ctx: Option<u64>,
-    /// Modalities text from the page (`Text, Image`).
     pub modalities: String,
 }
 
-/// A full model directory page: description, capability chips, tag variants.
 #[derive(Debug, Clone, Default)]
 pub struct ModelPage {
     pub name: String,
     pub desc: String,
-    /// Capability chips shown on the page (`tools`, `vision`, `thinking`…).
     pub caps: Vec<String>,
     pub tags: Vec<TagInfo>,
 }
 
 // ---------------------------------------------------------------------------
-// Scrapers
 // ---------------------------------------------------------------------------
 
-/// Extract `href="/library/<name>"` targets from an HTML page.
 fn extract_library_hrefs(html: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut rest = html;
@@ -86,8 +64,6 @@ fn extract_library_hrefs(html: &str) -> Vec<String> {
         rest = &rest[pos + "href=\"/library/".len()..];
         if let Some(end) = rest.find('"') {
             let target = &rest[..end];
-            // Model hrefs are bare names (tags carry a ':' — those belong to
-            // the per-model page scrape).
             if !target.is_empty()
                 && !target.contains(':')
                 && !target.contains('/')
@@ -103,7 +79,6 @@ fn extract_library_hrefs(html: &str) -> Vec<String> {
     out
 }
 
-/// Extract `href="/library/<name>:<tag>"` targets (deduped, order kept).
 #[cfg(test)]
 fn extract_tag_hrefs(html: &str, name: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -124,8 +99,6 @@ fn extract_tag_hrefs(html: &str, name: &str) -> Vec<String> {
     out
 }
 
-/// Search the live directory. Names only — details live on the model page.
-/// Search the live directory. Names only — details live on the model page.
 pub async fn search(query: &str, source: Source) -> KestrelResult<HubCatalog> {
     match source {
         Source::Ollama => ollama_search(query).await,
@@ -159,8 +132,6 @@ async fn ollama_search(query: &str) -> KestrelResult<HubCatalog> {
     Ok(HubCatalog { query: q.to_string(), entries, live: true })
 }
 
-/// Hugging Face model search (public API, no key). GGUF-carrying repos only
-/// (`filter=gguf`), ranked by downloads. Desc carries popularity.
 async fn hf_search(query: &str) -> KestrelResult<HubCatalog> {
     let q = query.trim();
     let mut url = "https://huggingface.co/api/models?filter=gguf&limit=50&sort=downloads&direction=-1".to_string();
@@ -199,7 +170,6 @@ pub(crate) fn parse_hf_search(body: &str) -> KestrelResult<Vec<HubEntry>> {
         .collect())
 }
 
-/// 1234567 → "1.2M" (compact counts for the HF popularity blurb).
 fn fmt_count(n: u64) -> String {
     if n >= 1_000_000 {
         format!("{:.1}M", n as f64 / 1e6)
@@ -210,8 +180,6 @@ fn fmt_count(n: u64) -> String {
     }
 }
 
-/// HF repo file tree → the `.gguf` weights, as tag-like entries with sizes.
-/// `ollama pull hf.co/<repo>:<file>` consumes exactly these.
 pub async fn hf_files(repo: &str) -> KestrelResult<Vec<TagInfo>> {
     let client = reqwest::Client::builder()
         .timeout(SEARCH_TIMEOUT)
@@ -231,9 +199,6 @@ pub(crate) fn parse_hf_tree(body: &str, repo: &str) -> KestrelResult<Vec<TagInfo
     let arr = match v {
         serde_json::Value::Array(a) => a,
         serde_json::Value::Object(o) => {
-            // Diagnose: HF occasionally answers objects (errors/shape changes).
-            // 401 "Invalid username or password" is HF's answer for a missing
-            // or private repo, not an auth prompt — say so plainly.
             let preview: String = body.chars().take(180).collect();
             let err = o
                 .get("error")
@@ -261,10 +226,6 @@ pub(crate) fn parse_hf_tree(body: &str, repo: &str) -> KestrelResult<Vec<TagInfo
         if !path.to_lowercase().ends_with(".gguf") {
             continue;
         }
-        // Repos split huge models into multi-part files (-00001-of-00003);
-        // `ollama pull` needs every part, so treat part N of M as the full
-        // size (each part reports its own bytes — summed they overcount, but
-        // listing per-part is the honest view).
         let size = f
             .get("lfs")
             .and_then(|l| l.get("size"))
@@ -282,8 +243,6 @@ pub(crate) fn parse_hf_tree(body: &str, repo: &str) -> KestrelResult<Vec<TagInfo
     Ok(out)
 }
 
-/// Parse the size/context/modality row that follows a tag link
-/// (`3.4GB · 128K context window · Text, Image · 2 months ago`).
 fn parse_size_row(html: &str) -> Option<(u64, Option<u64>, String)> {
     let bytes_idx = html.find('·')?;
     let start = html[..bytes_idx]
@@ -349,7 +308,6 @@ pub(crate) fn parse_model_page(html: &str, name: &str) -> KestrelResult<ModelPag
         rest = &rest[pos + prefix.len()..];
         let Some(end) = rest.find('"') else { break };
         let tag = rest[..end].to_string();
-        // The size row follows within ~900 bytes of the tag link.
         let tail: String = rest[end..].chars().take(900).collect();
         rest = &rest[end..];
         if tag.is_empty() || !seen.insert(tag.clone()) {
@@ -379,7 +337,6 @@ pub async fn model_page(name: &str) -> KestrelResult<ModelPage> {
 }
 
 /// Pages cache (10-min TTL) — auto-fetching on selection change must not
-/// re-hit the registry every time the user arrows back to a model.
 pub async fn model_page_cached(name: &str) -> KestrelResult<ModelPage> {
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -412,8 +369,6 @@ fn urlencode(s: &str) -> String {
     out
 }
 
-/// Offline curated fallback (a slice of the directory, good enough to browse
-/// and pull from when the network is down). (name, description).
 pub const CURATED: &[(&str, &str)] = &[
     ("gemma3", "Google Gemma 3 (1B–27B, multimodal)"),
     ("llama3.2", "Meta Llama 3.2 (1B/3B, multilingual)"),
@@ -437,7 +392,6 @@ pub const CURATED: &[(&str, &str)] = &[
     ("deepseek-coder-v2", "DeepSeek Coder v2 (16B MoE)"),
 ];
 
-/// Fallback catalog when the live directory is unreachable.
 pub fn curated_catalog() -> HubCatalog {
     HubCatalog {
         query: String::new(),
@@ -453,7 +407,6 @@ pub fn curated_catalog() -> HubCatalog {
     }
 }
 
-/// HF tree cache (same TTL as pages).
 pub async fn hf_files_cached(repo: &str) -> KestrelResult<Vec<TagInfo>> {
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -475,7 +428,6 @@ pub async fn hf_files_cached(repo: &str) -> KestrelResult<Vec<TagInfo>> {
     Ok(files)
 }
 
-/// Cached live search: same query within the TTL returns the cached page.
 pub async fn search_cached(query: &str, source: Source) -> KestrelResult<HubCatalog> {
     use std::sync::Mutex;
     static CACHE: Mutex<Option<(String, Source, HubCatalog, std::time::Instant)>> = Mutex::new(None);
@@ -491,7 +443,6 @@ pub async fn search_cached(query: &str, source: Source) -> KestrelResult<HubCata
         Ok(c) => c,
         Err(e) => {
             if q.is_empty() && source == Source::Ollama {
-                // Only the fallback is usable offline with no query.
                 return Ok(curated_catalog());
             }
             return Err(e);
@@ -504,10 +455,8 @@ pub async fn search_cached(query: &str, source: Source) -> KestrelResult<HubCata
 }
 
 // ---------------------------------------------------------------------------
-// Machine-based suggestions
 // ---------------------------------------------------------------------------
 
-/// Where a candidate tag would run on this machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Fit {
@@ -536,33 +485,26 @@ impl Fit {
     }
 }
 
-/// One scored `model:tag` candidate.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Suggestion {
     pub model: String,
     pub size_bytes: u64,
-    /// Parameter count guessed from the quantized size (~Q4 bits/weight).
     pub params_est_b: f64,
     pub ctx: Option<u64>,
     pub gpu_tok_s: Option<f64>,
     pub cpu_tok_s: f64,
-    /// Weights as a share of total VRAM (0..=100+).
     pub vram_pct: f64,
     pub fit: Fit,
     pub score: f64,
 }
 
-/// The saved machine evaluation: what was measured + the ranked suggestions.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SuggestReport {
     pub evaluated_at: chrono::DateTime<chrono::Utc>,
-    /// One-line machine summary the evaluation was based on.
     pub machine: String,
     pub items: Vec<Suggestion>,
 }
 
-/// Assumed bytes-per-parameter for a typical Q4-class quant (used only to
-/// guess parameter counts for remote models — always labeled `est`).
 const EST_BYTES_PER_PARAM: f64 = 0.6;
 
 fn classify(size_bytes: u64, host: &HostInfo) -> Fit {
@@ -586,7 +528,6 @@ fn classify(size_bytes: u64, host: &HostInfo) -> Fit {
     }
 }
 
-/// Score one tag against the machine.
 fn score_tag(model: &str, tag: &TagInfo, host: &HostInfo) -> Suggestion {
     let params_est_b = tag.size_bytes as f64 / (EST_BYTES_PER_PARAM * 1e9);
     let asset = crate::model::ModelAsset {
@@ -638,9 +579,6 @@ fn score_tag(model: &str, tag: &TagInfo, host: &HostInfo) -> Suggestion {
     }
 }
 
-/// Resolve a model reference (ollama tag/name, HF-cache repo, canonical id,
-/// or display name) into the best matching inventory asset. Exact matches
-/// win; case-insensitive contains is the fallback. `None` = nothing found.
 pub async fn resolve_by_name(
     cfg: &crate::config::Config,
     model: &str,
@@ -651,7 +589,6 @@ pub async fn resolve_by_name(
     }
     for adapter in crate::providers::registry(cfg) {
         let Ok(scan) = adapter.scan().await else { continue };
-        // Pass 1: exact (tag/local-ref/canonical id/display name).
         for a in &scan.assets {
             if a.display_name.to_lowercase() == needle
                 || a.canonical_id.to_lowercase() == needle
@@ -663,7 +600,6 @@ pub async fn resolve_by_name(
                 return Ok(Some(a.clone()));
             }
         }
-        // Pass 2: case-insensitive contains ("phi3" → "phi3:latest").
         for a in &scan.assets {
             if a.display_name.to_lowercase().contains(&needle)
                 || a
@@ -678,16 +614,11 @@ pub async fn resolve_by_name(
     Ok(None)
 }
 
-/// Resolve a **possibly-not-installed** model reference from the Hub
-/// catalogs — ollama.com library pages (per-tag size + native ctx) or HF
-/// file trees (per-file size) — as a synthetic asset for the fit calculator.
 /// This is what lets `kestrel fit llama3.1:8b` score a model that was never
-/// pulled.
 pub async fn resolve_remote(model: &str) -> KestrelResult<crate::model::ModelAsset> {
     let model = model.trim();
     let miss = |what: String| crate::error::KestrelError::Runtime(what);
 
-    // HF form: hf.co/<repo>[:<file>]
     if let Some(rest) = model.strip_prefix("hf.co/") {
         let (repo, file) = match rest.split_once(':') {
             Some((r, f)) => (r.to_string(), Some(f.to_string())),
@@ -707,7 +638,6 @@ pub async fn resolve_remote(model: &str) -> KestrelResult<crate::model::ModelAss
         return Ok(synthetic_asset(&format!("hf.co/{repo}"), pick));
     }
 
-    // Ollama form: name[:tag]
     let (name, tag) = match model.split_once(':') {
         Some((n, t)) => (n.to_string(), Some(t.to_string())),
         None => (model.to_string(), None),
@@ -734,9 +664,7 @@ pub async fn resolve_remote(model: &str) -> KestrelResult<crate::model::ModelAss
     Ok(synthetic_asset(&name, ti))
 }
 
-/// Build a fit-calculator-ready asset from registry metadata alone.
 fn synthetic_asset(name: &str, t: &TagInfo) -> crate::model::ModelAsset {
-    // ~Q4-class quant: ≈0.6 bytes per parameter (labeled est downstream).
     let params_est_b = t.size_bytes as f64 / 6.0e8;
     crate::model::ModelAsset {
         canonical_id: format!("{}:{}", name, t.tag),
@@ -763,16 +691,11 @@ fn synthetic_asset(name: &str, t: &TagInfo) -> crate::model::ModelAsset {
     }
 }
 
-/// Evaluate catalog entries against this machine: fetch each model page or
-/// HF file tree (cached), score every tag/gguf, keep the best per model,
-/// rank. Both ollama and huggingface entries participate.
 pub async fn evaluate_suggestions(
     entries: &[HubEntry],
     host: &HostInfo,
     limit_per_source: usize,
 ) -> KestrelResult<SuggestReport> {
-    // Fetch candidate pages/trees concurrently (8 in flight) — the old
-    // sequential loop made For You take ~60 s; this lands it in ~8-12 s.
     let host = Arc::new(host.clone());
     let sem = Arc::new(tokio::sync::Semaphore::new(8));
     let mut set: tokio::task::JoinSet<(String, Vec<TagInfo>)> = tokio::task::JoinSet::new();
@@ -781,7 +704,7 @@ pub async fn evaluate_suggestions(
     for entry in entries {
         let (taken, limit) = match entry.source {
             Source::Ollama => (&mut ollama_taken, limit_per_source),
-            Source::HuggingFace => (&mut hf_taken, 40), // deeper reach: top-downloads skew large
+            Source::HuggingFace => (&mut hf_taken, 40),
         };
         if *taken >= limit {
             continue;
@@ -806,7 +729,6 @@ pub async fn evaluate_suggestions(
         });
     }
 
-    // Score every candidate tag/gguf as its fetch lands.
     let mut items: Vec<Suggestion> = Vec::new();
     while let Some(joined) = set.join_next().await {
         let (name, tags) = match joined {
@@ -814,7 +736,6 @@ pub async fn evaluate_suggestions(
             Err(_) => continue,
         };
         for tag in &tags {
-            // Skip sub-0.2GB toy variants and HF repo-dump monsters (>80 GB).
             if tag.size_bytes < 200 * 1024 * 1024 || tag.size_bytes > 80_000_000_000 {
                 continue;
             }
@@ -825,7 +746,6 @@ pub async fn evaluate_suggestions(
         }
     }
 
-    // Keep the best candidate per model family (ollama tags + HF files alike).
     items.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
     let mut seen = std::collections::HashSet::new();
     items.retain(|s| {

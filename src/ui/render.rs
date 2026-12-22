@@ -1,13 +1,4 @@
-//! 3-zone adaptive TUI layout — `SPEC.md` §6.B, premium pass.
-//!
-//! Zone 1: header block (title bar with GPU/temp/power, VRAM + RAM gauges,
-//! per-provider VRAM breakdown, throughput, warnings/flash). Zone 2: active
-//! models table with row selection, sort indicator and (toggleable) detail
-//! drawer on the right. Zone 3: tabbed bottom zone (Inventory / Storage &
-//! Dupes / Slots / GPUs & PIDs / Logs) with a live key-hint footer that doubles
-//! as the action-flash area.
-//!
-//! `draw` is deterministic: all time flows through the explicit `now` arg.
+//! 3-zone adaptive TUI layout, premium pass.
 
 use chrono::{DateTime, Utc};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -17,21 +8,17 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, TableState};
 use std::sync::Mutex;
 
-/// Last-frame pane geometry for mouse hit-testing (written during render,
-/// read by the input handler). Not serialized anywhere — pure UI plumbing.
 #[derive(Debug, Clone, Default)]
 pub struct PaneRect {
     pub x: u16,
     pub y: u16,
     pub w: u16,
     pub h: u16,
-    /// First visible data row (table scroll offset).
     pub offset: usize,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Geometry {
-    /// Tab title x-ranges on the tabs-zone top border row.
     pub tabs: Vec<(u16, u16)>,
     pub tabs_y: u16,
     pub models: Option<PaneRect>,
@@ -39,9 +26,7 @@ pub struct Geometry {
     pub storage: Option<PaneRect>,
     pub servers: Option<PaneRect>,
     pub hub: Option<PaneRect>,
-    /// Hub tag lines in the details pane: (x, first-line y, visible count).
     pub hub_tags: Option<(u16, u16, u16)>,
-    /// Clickable Hub title controls: (x0, x1, key-equivalent) on the title row.
     pub hub_title: Vec<(u16, u16, char)>,
     pub hub_title_y: u16,
 }
@@ -65,7 +50,6 @@ impl Geometry {
     }
 }
 
-/// Snapshot of the last rendered geometry (for the mouse handler).
 pub fn geometry() -> Geometry {
     GEOMETRY.lock().map(|g| g.clone()).unwrap_or_default()
 }
@@ -84,7 +68,6 @@ use crate::model::{LoadedInstance, ModelAsset, Snapshot};
 use crate::ui::theme::Theme;
 use crate::ui::widgets::SegmentedBar;
 
-/// Which zone owns keyboard focus (border highlight + input routing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
     Header,
@@ -92,7 +75,7 @@ pub enum Focus {
     Tabs,
 }
 
-/// Zone-3 tab titles — `SPEC.md` §6.B mock.
+/// Zone-3 tab titles mock.
 pub const TAB_TITLES: [&str; 6] = [
     "Inventory",
     "Storage & Dupes",
@@ -102,7 +85,6 @@ pub const TAB_TITLES: [&str; 6] = [
     "Hub",
 ];
 
-/// Active-table sort key — cycles with `s`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortKey {
     Name,
@@ -111,7 +93,6 @@ pub enum SortKey {
 }
 
 impl SortKey {
-    /// Title annotation for the active sort.
     pub fn label(self) -> &'static str {
         match self {
             Self::Name => "name",
@@ -121,8 +102,6 @@ impl SortKey {
     }
 }
 
-/// The displayed (sorted + filtered) instance list — shared by the renderer
-/// and the key dispatcher so selection indices always agree.
 pub fn display_list(snap: &Snapshot, view: &super::ViewState) -> Vec<LoadedInstance> {
     let mut list: Vec<LoadedInstance> = snap
         .loaded
@@ -146,8 +125,6 @@ pub fn display_list(snap: &Snapshot, view: &super::ViewState) -> Vec<LoadedInsta
     list
 }
 
-/// The Inventory tab's filtered asset list (stable order), shared by the
-/// renderer and the key dispatcher — `l` loads from here.
 pub fn display_inventory(snap: &Snapshot, view: &super::ViewState) -> Vec<ModelAsset> {
     let f = view.filter.trim().to_lowercase();
     snap.models
@@ -161,8 +138,6 @@ pub fn display_inventory(snap: &Snapshot, view: &super::ViewState) -> Vec<ModelA
         .collect()
 }
 
-/// The Hub tab's filtered catalog, shared by renderer + key dispatcher.
-/// Filters on the Hub's own `\` search query — not the global `/` filter.
 pub fn display_hub(view: &super::ViewState) -> Vec<crate::ops::hub::HubEntry> {
     let Some(cat) = &view.hub_models else {
         return Vec::new();
@@ -179,7 +154,6 @@ pub fn display_hub(view: &super::ViewState) -> Vec<crate::ops::hub::HubEntry> {
         .collect()
 }
 
-/// In-place sort: `Name` asc, `Vram` desc (biggest first), `Tps` desc.
 pub fn sort_loaded(list: &mut [LoadedInstance], key: SortKey) {
     match key {
         SortKey::Name => list.sort_by(|a, b| a.instance_id.cmp(&b.instance_id)),
@@ -193,8 +167,6 @@ pub fn sort_loaded(list: &mut [LoadedInstance], key: SortKey) {
     }
 }
 
-/// Render one full frame. `now` is injected so rendering stays pure and
-/// unit-testable.
 pub fn draw(
     frame: &mut ratatui::Frame,
     snap: &Snapshot,
@@ -216,7 +188,6 @@ pub fn draw(
         as u16;
     let models_h = (3 + rows).max(4).min(area.height);
 
-    // Vertical skeleton: banner · gauges · strip · content · hint.
     let [banner_z, gauges_z, strip_z, content_z, hint_z] = Layout::vertical([
         Constraint::Length(banner_h),
         Constraint::Length(4),
@@ -226,8 +197,6 @@ pub fn draw(
     ])
     .areas::<5>(area);
 
-    // Content: left = models + tabs; right = ALWAYS-ON details pane (≥100
-    // cols). The pane follows the focused selection — no Enter toggle needed.
     let show_details = content_z.width >= 100;
     let [left_z, details_z] = if show_details {
         Layout::horizontal([Constraint::Min(56), Constraint::Length(48)])
@@ -251,12 +220,10 @@ pub fn draw(
     if hint_h > 0 {
         draw_hint(frame, hint_z, theme, view, now);
     }
-    // Modal confirmations render last, centered over everything.
     draw_confirm_modal(frame, area, theme, view);
     draw_password_modal(frame, area, theme, view);
 }
 
-/// Centered sudo-password modal: typed characters render as `●` — the value
 /// never appears anywhere.
 fn draw_password_modal(
     frame: &mut ratatui::Frame,
@@ -300,9 +267,6 @@ fn draw_password_modal(
     );
 }
 
-/// ASCII wordmark — ANSI Shadow (rendered from the canonical .flf, not
-/// hand-copied: the previous banner's "L" was actually the font's `!` glyph,
-/// which read as "KESTRE!"). The vertical fade (bold → dim) gives it depth.
 const BANNER: [&str; 6] = [
     "██╗  ██╗███████╗███████╗████████╗██████╗ ███████╗██╗     ",
     "██║ ██╔╝██╔════╝██╔════╝╚══██╔══╝██╔══██╗██╔════╝██║     ",
@@ -321,8 +285,6 @@ fn draw_banner(frame: &mut ratatui::Frame, area: Rect, theme: &Theme) {
     }
     let x = area.x + (area.width - w) / 2;
     for (i, line) in BANNER.iter().enumerate() {
-        // Vertical fade: bright cap rows, dimmed lower rows — a 3-D feel
-        // without needing truecolor gradients.
         let style = if i < 3 {
             Style::new().fg(theme.ok).bold()
         } else {
@@ -334,7 +296,6 @@ fn draw_banner(frame: &mut ratatui::Frame, area: Rect, theme: &Theme) {
             rect,
         );
     }
-    // Tagline only when the terminal can afford the extra row.
     if area.height >= 7 && area.width >= BANNER_TAGLINE.chars().count() as u16 {
         let tw = BANNER_TAGLINE.chars().count() as u16;
         let rect = Rect {
@@ -353,10 +314,6 @@ fn draw_banner(frame: &mut ratatui::Frame, area: Rect, theme: &Theme) {
     }
 }
 
-/// Centered modal for pending confirmations (`l`/`u`/`D`/`P`/`E`): the only
-/// live keys are `y`/Enter (run) and `n`/Esc (cancel) — everything else,
-/// including `q`, is swallowed so an accidental press behind the modal can't
-/// quit the TUI or fire an action.
 fn draw_confirm_modal(
     frame: &mut ratatui::Frame,
     area: Rect,
@@ -404,10 +361,8 @@ fn draw_confirm_modal(
 
 // ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
-// Zone 1 — gauge row (GPU · CPU · MEM, responsive boxes)
 // ---------------------------------------------------------------------------
 
-/// One bordered gauge box: `title` + a segmented bar + a numeric line.
 fn gauge_box(
     frame: &mut ratatui::Frame,
     area: Rect,
@@ -447,8 +402,6 @@ fn gauge_box(
     );
 }
 
-/// The responsive gauge row: GPU (VRAM) · CPU · MEM — one row of boxes on wide
-/// terminals, stacked on narrow ones (<72 cols).
 fn draw_gauge_row(
     frame: &mut ratatui::Frame,
     area: Rect,
@@ -518,10 +471,8 @@ fn draw_gauge_row(
 }
 
 // ---------------------------------------------------------------------------
-// Zone 2 — active models (+ detail drawer)
 // ---------------------------------------------------------------------------
 
-/// `9.2` → `"9.2B"`, `0.5` → `"0.5B"`, `235.0` → `"235B"` (billions of params).
 fn fmt_params(b: f64) -> String {
     let s = if b >= 100.0 {
         format!("{b:.0}")
@@ -538,8 +489,6 @@ fn fmt_params(b: f64) -> String {
     format!("{s}B")
 }
 
-/// Human summary of what a model can do (modalities + learned capabilities).
-/// `None` when there is nothing beyond plain text.
 fn capability_summary(asset: &ModelAsset) -> Option<String> {
     use crate::model::{ModelCapability as Cap, Modality};
     let mut labels: Vec<&str> = Vec::new();
@@ -569,7 +518,6 @@ fn capability_summary(asset: &ModelAsset) -> Option<String> {
     }
 }
 
-/// Decode-throughput estimate line: `~51 t/s GPU · ~10 t/s CPU (est)`.
 fn speed_line(asset: &ModelAsset, gpu: Option<&crate::model::Gpu>) -> Option<String> {
     let est = crate::hw::fit::estimate_speed(asset, gpu);
     if est.bytes_per_token <= 0.0 {
@@ -588,7 +536,6 @@ fn speed_line(asset: &ModelAsset, gpu: Option<&crate::model::Gpu>) -> Option<Str
     })
 }
 
-/// Detail body for a disk ASSET (Asset Details pane).
 fn draw_asset_body(
     frame: &mut ratatui::Frame,
     area: Rect,
@@ -657,7 +604,6 @@ fn draw_asset_body(
         lines.push(kv(label, format!("{}:{}", r.provider_id, r.local_ref)));
     }
     lines.push(Line::from(""));
-    // Contextual hint: which action key applies from here.
     let hint = if view.tab == 1 {
         " this row = Storage & Dupes detail"
     } else {
@@ -670,8 +616,6 @@ fn draw_asset_body(
     );
 }
 
-/// Slim strip under the gauges: provider VRAM breakdown + throughput (left),
-/// flash/warnings (right).
 fn draw_status_strip(
     frame: &mut ratatui::Frame,
     area: Rect,
@@ -689,7 +633,6 @@ fn draw_status_strip(
     ])
     .areas::<2>(area);
 
-    // Left: per-provider VRAM + total throughput.
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut order: Vec<String> = Vec::new();
     let mut per_provider: Vec<(String, u64)> = Vec::new();
@@ -726,7 +669,6 @@ fn draw_status_strip(
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), left_z);
 
-    // Right: flash > warnings > healthy.
     let flash_span = view.flash.as_ref().and_then(|(msg, is_err, until)| {
         (*until > now).then(|| {
             let color = if *is_err { theme.err } else { theme.ok };
@@ -878,7 +820,6 @@ fn loaded_row(inst: &LoadedInstance, snap: &Snapshot, theme: &Theme, now: DateTi
     ])
 }
 
-/// `ollama:<tag>#<hash>` → `<tag>` (the user-facing model name).
 fn ollama_tag_of(inst: &LoadedInstance) -> Option<String> {
     let rest = inst.instance_id.strip_prefix("ollama:")?;
     Some(match rest.split_once('#') {
@@ -887,8 +828,6 @@ fn ollama_tag_of(inst: &LoadedInstance) -> Option<String> {
     })
 }
 
-/// Best human-facing name for a table row / drawer title:
-/// ollama tag > linked asset display name > path stem > raw instance id.
 fn user_facing_name(inst: &LoadedInstance, snap: &Snapshot) -> String {
     if let Some(tag) = ollama_tag_of(inst) {
         return tag;
@@ -906,9 +845,6 @@ fn user_facing_name(inst: &LoadedInstance, snap: &Snapshot) -> String {
     inst.instance_id.clone()
 }
 
-/// Always-on right pane: details of the current selection, no toggle needed.
-/// Models focus → instance details; Inventory/Storage tabs → asset details;
-/// anything else → a quiet placeholder. Empty when nothing is selected.
 fn draw_details_pane(
     frame: &mut ratatui::Frame,
     area: Rect,
@@ -943,7 +879,6 @@ fn draw_details_pane(
         frame.render_widget(Paragraph::new(lines), inner);
     };
 
-    // Hub · For You: the selected suggestion's card.
     if view.focus == Focus::Tabs && view.tab == 5 && view.hub_mode == super::HubMode::Suggest {
         let Some(report) = &view.hub_suggest else {
             placeholder("evaluation pending…");
@@ -985,8 +920,6 @@ fn draw_details_pane(
         return;
     }
 
-    // Hub tab → remote model details with tag variants. Rendered in two
-    // fixed areas so the tag lines have exact row positions (mouse clicks).
     if view.focus == Focus::Tabs && view.tab == 5 {
         let entries = display_hub(view);
         let Some(entry) = entries.get(view.hub_selected) else {
@@ -1005,7 +938,7 @@ fn draw_details_pane(
             "provider",
             entry.source.label().to_string(),
         ));
-        let info_h = info.len() as u16 + 1; // + blank separator
+        let info_h = info.len() as u16 + 1;
         let [info_z, tags_z, hint_z] = Layout::vertical([
             Constraint::Length(info_h),
             Constraint::Min(0),
@@ -1014,7 +947,6 @@ fn draw_details_pane(
         .areas::<3>(inner);
         frame.render_widget(Paragraph::new(info), info_z);
 
-        // Hub · HF: file list + per-file card (P pulls hf.co/…).
         if view.hub_source == crate::ops::hub::Source::HuggingFace {
             let kv = |k: &str, v: String| {
                 Line::from(vec![
@@ -1041,7 +973,6 @@ fn draw_details_pane(
                 Some((n, files)) if n == &entry.name && !files.is_empty() => {
                     let show_card = view.hub_side == super::HubSide::Tags
                         && view.hub_tag_selected < files.len();
-                    // One line per file; reserve room for the card when shown.
                     let vis = if show_card {
                         ((files_z.height.saturating_sub(1)) as usize / 2).max(1)
                     } else {
@@ -1077,7 +1008,6 @@ fn draw_details_pane(
                     set_geometry(|g| {
                         g.hub_tags = Some((files_z.x, files_z.y + 1, vis as u16));
                     });
-                    // Per-file card, anchored after the rendered list.
                     if show_card {
                         if let Some(f) = files.get(view.hub_tag_selected) {
                             let rendered = files
@@ -1128,7 +1058,6 @@ fn draw_details_pane(
         }
         match &view.hub_page {
             Some((n, page)) if n == &entry.name => {
-                // Tag list (compact) + full card for the SELECTED tag.
                 let sel = page.tags.get(view.hub_tag_selected);
                 let mut tag_lines: Vec<Line<'static>> = Vec::new();
                 tag_lines.push(Line::from(Span::styled(
@@ -1139,8 +1068,6 @@ fn draw_details_pane(
                     ),
                     Style::new().fg(theme.dim),
                 )));
-                // Reserve room for the card below: show at most 4 tag rows
-                // while a tag's details are displayed.
                 let mut reserved = 1u16;
                 if view.hub_side == super::HubSide::Tags && sel.is_some() {
                     reserved = 8;
@@ -1171,14 +1098,10 @@ fn draw_details_pane(
                     )));
                 }
                 frame.render_widget(Paragraph::new(tag_lines), tags_z);
-                // Exact hit-test geometry for tag lines (click/wheel targets).
                 set_geometry(|g| {
                     g.hub_tags = Some((tags_z.x, tags_z.y + 1, visible_tags as u16));
                 });
 
-                // Card for the selected tag: description, params (est),
-                // sizes, (est) tok/s, %VRAM, caps, ctx max + suggestion,
-                // sub-agents. Anchored right after the rendered tag lines.
                 if view.hub_side == super::HubSide::Tags {
                     if let Some(tag) = sel {
                         let rendered = page
@@ -1220,7 +1143,6 @@ fn draw_details_pane(
         return;
     }
 
-    // Tabs pane -> asset details (Inventory + Storage share the selection).
     if inventory_pane {
         let assets = display_inventory(snap, view);
         let Some(asset) = assets.get(view.inv_selected) else {
@@ -1231,7 +1153,6 @@ fn draw_details_pane(
         return;
     }
 
-    // Models focus -> instance details; other tabs have no selection.
     if view.focus != Focus::Models {
         placeholder("focus a model or an Inventory row with j/k");
         return;
@@ -1301,8 +1222,6 @@ fn draw_details_pane(
         if let Some(speed) = speed_line(a, snap.host.gpus.first()) {
             lines.push(kv("est tok/s", speed));
         }
-        // "Sub-agents" = parallel serving slots; the context splits across
-        // them (llama-server `-np`, ollama's num_parallel).
         let slots_sub = inst.slots_total.map(|t| {
             let t = t.max(1) as u64;
             let each = inst
@@ -1330,7 +1249,6 @@ fn draw_details_pane(
 }
 
 // ---------------------------------------------------------------------------
-// Zone 3 — tabbed bottom zone
 // ---------------------------------------------------------------------------
 
 fn draw_tabs_zone(
@@ -1391,11 +1309,6 @@ fn draw_tabs_zone(
     }
 }
 
-/// Tab [6] Hub: searchable directory of models pullable from the connected
-/// ollama registry. Live scrape with an offline curated fallback.
-/// Card shown under the tag list for the SELECTED tag (Hub → tags side):
-/// description, params (est), sizes, (est) tok/s, %VRAM, caps, ctx max and
-/// a context suggestion based on this machine's GPU/RAM, and sub-agents.
 fn draw_hub_tag_card(
     frame: &mut ratatui::Frame,
     area: Rect,
@@ -1405,9 +1318,7 @@ fn draw_hub_tag_card(
     page_caps: &[String],
     snap: &Snapshot,
 ) {
-    // Synthetic asset: the remote tag's size + page context feed the same
-    // fit/speed calculators the local inventory uses.
-    let params_est_b = tag.size_bytes as f64 / 6.0e8; // ~Q4 bytes/param
+    let params_est_b = tag.size_bytes as f64 / 6.0e8;
     let asset = crate::model::ModelAsset {
         canonical_id: format!("{}:{}", entry.name, tag.tag),
         display_name: format!("{}:{}", entry.name, tag.tag),
@@ -1440,10 +1351,8 @@ fn draw_hub_tag_card(
         100.0
     };
 
-    // Context suggestion: how much ctx fits on the GPU next to these weights
-    // (f16 KV, single slot), capped by the page's native context.
     let layers = crate::hw::fit::estimate_layers(Some(params_est_b));
-    let kv_per_token = 2.0 * 8.0 * 128.0 * layers as f64 * 2.0; // K+V · heads · dim · f16
+    let kv_per_token = 2.0 * 8.0 * 128.0 * layers as f64 * 2.0;
     let vram_free = vram_total.saturating_sub(tag.size_bytes + 600 * 1024 * 1024);
     let ctx_gpu = if kv_per_token > 0.0 {
         (vram_free as f64 / kv_per_token) as u64
@@ -1512,7 +1421,6 @@ fn draw_hub_tab(
     theme: &Theme,
     view: &super::ViewState,
 ) {
-    // Title segments with click targets: (text, active, Some(key-equivalent)).
     let mut segs: Vec<(String, bool, Option<char>)> = vec![(" Hub · ".into(), false, None)];
     match view.hub_mode {
         super::HubMode::Browse => {
@@ -1552,7 +1460,6 @@ fn draw_hub_tab(
     };
     segs.push((format!("{status} "), false, None));
 
-    // Render segments, recording x-ranges for mouse clicks.
     let mut title_spans: Vec<Span<'static>> = Vec::new();
     let mut acts: Vec<(u16, u16, char)> = Vec::new();
     let mut cx = area.x + 1;
@@ -1588,8 +1495,6 @@ fn draw_hub_tab(
     draw_hub_browse_tab(frame, inner, theme, view);
 }
 
-/// Hub · For You: machine-evaluated model suggestions (est tok/s, %VRAM,
-/// score) — computed once and kept; `e` re-evaluates against fresh numbers.
 fn draw_hub_suggest_tab(
     frame: &mut ratatui::Frame,
     inner: Rect,
@@ -1610,7 +1515,7 @@ fn draw_hub_suggest_tab(
             ]),
             inner,
         );
-        set_geometry(|g| g.hub = None); // no list yet: don't leak stale rects
+        set_geometry(|g| g.hub = None);
         return;
     };
     let [sum_z, list_z] = Layout::vertical([Constraint::Length(2), Constraint::Min(0)])
@@ -1714,7 +1619,6 @@ fn draw_hub_browse_tab(
             None => " · press r to fetch",
         }
     };
-    // The outer Hub block already frames this pane; render straight in.
     let inner = area;
     if inner.height == 0 || inner.width < 12 {
         return;
@@ -1765,9 +1669,7 @@ fn draw_hub_browse_tab(
         frame.render_widget(empty, inner);
         return;
     }
-    // Manual viewport: rows [hub_window .. +visible]; the wheel scrolls this
-    // window (highlight keeps its screen position), j/k move the highlight.
-    let visible = inner.height.saturating_sub(1) as usize; // minus header
+    let visible = inner.height.saturating_sub(1) as usize;
     let rows = entries
         .iter()
         .skip(view.hub_window)
@@ -1793,8 +1695,7 @@ fn draw_hub_browse_tab(
     set_geometry(|g| g.hub = Some(pane(inner, view.hub_window)));
 }
 
-/// Tab [1]: disk-truth inventory, filtered by substring on canonical id /
-/// display name (`SPEC.md` §6.A facets land in phase 3).
+/// display name (facets land in phase 3).
 fn draw_inventory_tab(
     frame: &mut ratatui::Frame,
     area: Rect,
@@ -1803,7 +1704,6 @@ fn draw_inventory_tab(
     filter: &str,
     view: &super::ViewState,
 ) {
-    // Same filtering the key dispatcher uses (display_inventory).
     let filtered: Vec<ModelAsset> = {
         let f = filter.trim().to_lowercase();
         snap.models
@@ -1869,9 +1769,6 @@ fn draw_inventory_tab(
     });
 }
 
-/// Tab [2]: unique vs apparent footprint per model (dupe candidates).
-/// Same asset list + selection as Inventory — j/k navigates, drawer shows
-/// the selected asset's details.
 fn draw_storage_tab(
     frame: &mut ratatui::Frame,
     area: Rect,
@@ -1924,7 +1821,6 @@ fn draw_storage_tab(
     set_geometry(|g| g.storage = Some(pane(area, offset)));
 }
 
-/// Tab [3]: per-instance slots / queue / KV cache.
 fn draw_slots_tab(frame: &mut ratatui::Frame, area: Rect, snap: &Snapshot, theme: &Theme) {
     let mut lines: Vec<Line<'static>> = Vec::new();
     lines.push(Line::from(Span::styled(
@@ -1959,8 +1855,6 @@ fn draw_slots_tab(frame: &mut ratatui::Frame, area: Rect, snap: &Snapshot, theme
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-/// Tab [4]: hardware + servers, two tables with load bars — scannable at a
-/// glance instead of a loose column of lines.
 fn draw_gpus_tab(
     frame: &mut ratatui::Frame,
     area: Rect,
@@ -1975,7 +1869,6 @@ fn draw_gpus_tab(
     ])
     .areas::<2>(area);
 
-    // ── Hardware: system · CPU · MEM · each GPU with load bars ──
     let mut hw_rows: Vec<Row<'static>> = Vec::new();
     hw_rows.push(Row::new([
         Cell::from("OS"),
@@ -2106,7 +1999,6 @@ fn draw_gpus_tab(
     .block(hw_block);
     frame.render_widget(hw_table, hw_z);
 
-    // ── Servers: one row per provider (selectable: s start · x stop · R restart) ──
     let srv_rows = snap.providers.iter().map(|p| {
         let (glyph, color) = match p.status {
             crate::model::ProviderStatus::Running => ("●", theme.ok),
@@ -2164,9 +2056,6 @@ fn draw_gpus_tab(
     set_geometry(|g| g.servers = Some(pane(srv_inner, offset)));
 }
 
-/// Tab [5]: live logs — kestrel's always-on event log + captured
-/// llama-server stderr + provider logs, classified OOM/CUDA/error, followed
-/// by current snapshot warnings.
 fn draw_logs_tab(frame: &mut ratatui::Frame, area: Rect, snap: &Snapshot, theme: &Theme) {
     let budget = area.height.saturating_sub(1) as usize;
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -2198,8 +2087,6 @@ fn draw_logs_tab(frame: &mut ratatui::Frame, area: Rect, snap: &Snapshot, theme:
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-/// Footer: contextual key guide for the focused pane (doubles as the
-/// action-flash area for a few seconds after any action).
 fn draw_hint(
     frame: &mut ratatui::Frame,
     area: Rect,
@@ -2305,10 +2192,8 @@ fn draw_hint(
 }
 
 // ---------------------------------------------------------------------------
-// Pure helpers (unit-tested below)
 // ---------------------------------------------------------------------------
 
-/// TTL column: `None` → `∞`, expired → `0m`, `14m30s` → `14m`, `2h` → `120m`.
 fn fmt_ttl(expires: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
     match expires {
         None => "∞".to_string(),
@@ -2319,7 +2204,6 @@ fn fmt_ttl(expires: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
     }
 }
 
-/// `8192` → `8k`, `32768` → `32k`, `1_048_576` → `1M`, `512` → `512`.
 fn fmt_ctx(ctx: u64) -> String {
     if ctx >= 1_048_576 && ctx % 1_048_576 == 0 {
         format!("{}M", ctx / 1_048_576)
@@ -2330,7 +2214,6 @@ fn fmt_ctx(ctx: u64) -> String {
     }
 }
 
-/// Compact VRAM figure: `10.1G`, `980M`, `512B`.
 fn fmt_g(bytes: u64) -> String {
     if bytes >= 1_000_000_000 {
         format!("{:.1}G", bytes as f64 / 1e9)
@@ -2341,7 +2224,6 @@ fn fmt_g(bytes: u64) -> String {
     }
 }
 
-/// Full `15.2 GB` figure for the header bars.
 fn fmt_gb(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / 1e9)
 }
@@ -2423,9 +2305,7 @@ mod tests {
     #[test]
     fn ttl_floors_minutes() {
         let now = Utc::now();
-        // 14m30s → "14m"
         assert_eq!(fmt_ttl(Some(now + Duration::seconds(14 * 60 + 30)), now), "14m");
-        // 2h → "120m"
         assert_eq!(fmt_ttl(Some(now + Duration::hours(2)), now), "120m");
     }
 
@@ -2436,7 +2316,7 @@ mod tests {
         assert_eq!(fmt_ctx(32768), "32k");
         assert_eq!(fmt_ctx(1_048_576), "1M");
         assert_eq!(fmt_ctx(131_072), "128k");
-        assert_eq!(fmt_ctx(4097), "4097"); // non-power-of-ten stays raw
+        assert_eq!(fmt_ctx(4097), "4097");
     }
 
     #[test]

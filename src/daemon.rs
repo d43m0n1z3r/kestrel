@@ -1,14 +1,4 @@
-//! [feature = "daemon"] — SQLite ring buffer + alerts (phase 3, behind `daemon` feature).
-//!
-//! `daemon start` spawns a detached collector process (`kestrel daemon __run`,
-//! hidden subcommand) that survives the parent CLI exit and writes one
-//! telemetry sample per poll interval to a bounded SQLite ring buffer
-//! (14-day retention), plus load/unload/crash/alert events.
-//!
-//! Alert evaluator (SPEC §6.G): VRAM above `alerts.vram_high_pct`, disk free
-//! below `alerts.disk_free_min_gb` — threshold-crossing events, deduplicated
-//! until the metric recovers. Best-effort desktop notification via
-//! `notify-send` when present.
+//! Opt-in collector (feature "daemon"): SQLite ring buffer, event detection, threshold alerts.
 
 use crate::error::{KestrelError, KestrelResult};
 use rusqlite::Connection;
@@ -81,14 +71,11 @@ fn count(conn: &Connection, sql: &str) -> u64 {
     conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap_or(0) as u64
 }
 
-/// Is the pid in the pidfile alive? (and is it actually a kestrel daemon?)
 fn pid_alive() -> Option<u32> {
     let raw = std::fs::read_to_string(pid_path()).ok()?;
     let pid: u32 = raw.trim().parse().ok()?;
     #[cfg(target_os = "linux")]
     {
-        // /proc/<pid> exists AND the process is a kestrel daemon (avoid pid reuse
-        // false-positives by checking the comm + the collector marker in cmdline).
         let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
         if !comm.trim().eq_ignore_ascii_case("kestrel") {
             return None;
@@ -102,10 +89,8 @@ fn pid_alive() -> Option<u32> {
 }
 
 // ---------------------------------------------------------------------------
-// start / stop / status
 // ---------------------------------------------------------------------------
 
-/// `daemon start`: spawn a detached collector child + write the pidfile.
 pub fn start() -> KestrelResult<DaemonStatus> {
     if let Some(pid) = pid_alive() {
         return Err(KestrelError::Runtime(format!(
@@ -122,23 +107,19 @@ pub fn start() -> KestrelResult<DaemonStatus> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
-        cmd.process_group(0); // detach: survives the parent CLI exit
+        cmd.process_group(0);
     }
     let child = cmd.spawn()
         .map_err(|e| KestrelError::Runtime(format!("cannot spawn collector: {e}")))?;
     std::fs::write(pid_path(), child.id().to_string())?;
-    // Give the child a beat to open the db, then report.
     std::thread::sleep(Duration::from_millis(300));
     status()
 }
 
-/// `daemon stop`: SIGTERM the collector, clear the pidfile.
 pub fn stop() -> KestrelResult<DaemonStatus> {
     if let Some(pid) = pid_alive() {
-        // Clean shutdown request: the collector exits on SIGTERM.
         #[cfg(unix)]
         {
-            // rustix/libc not linked directly; use kill via Command (no shell).
             let ok = std::process::Command::new("kill")
                 .args(["-TERM", &pid.to_string()])
                 .stdout(std::process::Stdio::null())
@@ -157,7 +138,6 @@ pub fn stop() -> KestrelResult<DaemonStatus> {
     status()
 }
 
-/// `daemon status`: pidfile liveness + real db counters.
 pub fn status() -> KestrelResult<DaemonStatus> {
     let pid = pid_alive();
     let path = db_path();
@@ -184,10 +164,8 @@ pub fn status() -> KestrelResult<DaemonStatus> {
 }
 
 // ---------------------------------------------------------------------------
-// Collector loop (the detached child body)
 // ---------------------------------------------------------------------------
 
-/// One telemetry sample insert + ring-buffer trim.
 fn insert_sample(
     conn: &Connection,
     vram_used: u64,
@@ -241,9 +219,6 @@ fn notify(title: &str, body: &str) {
     }
 }
 
-/// The detached collector body: sample → diff roster → evaluate alerts → trim.
-/// Exits on SIGTERM (`daemon stop`). Runs its own tokio runtime (the child
-/// process has none).
 pub fn collect_loop() -> KestrelResult<()> {
     let rt = tokio::runtime::Runtime::new()
         .map_err(|e| KestrelError::Runtime(format!("collector runtime: {e}")))?;
@@ -273,11 +248,10 @@ async fn collect_loop_inner() -> KestrelResult<()> {
         let tps: f64 = host
             .gpus
             .iter()
-            .map(|_| 0.0) // tok/s arrives from provider scans below
+            .map(|_| 0.0)
             .sum();
         let _ = tps;
 
-        // Provider roster (for load/unload/crash detection) + tok/s.
         let mut loaded_names: Vec<String> = Vec::new();
         let mut gen_tps = 0.0f64;
         let mut crashed: Vec<String> = Vec::new();
@@ -319,7 +293,6 @@ async fn collect_loop_inner() -> KestrelResult<()> {
             if gen_tps > 0.0 { Some(gen_tps) } else { None },
         )?;
 
-        // Roster diff → load/unload events.
         for name in &loaded_names {
             if !prev_loaded.contains(name) {
                 insert_event(&conn, "load", name)?;
@@ -336,7 +309,6 @@ async fn collect_loop_inner() -> KestrelResult<()> {
         }
         prev_loaded = loaded_names;
 
-        // Alert evaluator: threshold CROSSINGS only (no repeat spam).
         if gpu_total > 0 {
             let pct = (gpu_used as f64 / gpu_total as f64 * 100.0) as u32;
             let over = pct >= cfg.alerts.vram_high_pct;
@@ -349,7 +321,7 @@ async fn collect_loop_inner() -> KestrelResult<()> {
                 notify("kestrel: VRAM high", &format!("{pct}%"));
                 vram_alert_active = true;
             } else if !over && vram_alert_active {
-                vram_alert_active = false; // recovered; re-arm
+                vram_alert_active = false;
             }
         }
         let disks = sysinfo::Disks::new_with_refreshed_list();
@@ -376,7 +348,6 @@ async fn collect_loop_inner() -> KestrelResult<()> {
     }
 }
 
-/// Query helpers for future `daemon history` (phase-3.5); used by tests.
 pub fn recent_events(db: &std::path::Path, limit: usize) -> KestrelResult<Vec<(String, String)>> {
     let conn = open_db(db)?;
     let mut stmt = conn.prepare("SELECT kind, detail FROM events ORDER BY ts DESC LIMIT ?1")?;

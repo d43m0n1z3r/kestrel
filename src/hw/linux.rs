@@ -1,12 +1,4 @@
-//! Linux hardware collector — `SPEC.md` §6.C primary platform.
-//!
-//! Sources: NVML (NVIDIA GPUs + per-PID VRAM), `/proc/[pid]/statm` (RSS, cheap
-//! — one small file per process, no `/proc/[pid]/status` parsing), sysinfo
-//! `Disks` for mount free space. Everything degrades gracefully: a machine with
-//! no NVIDIA driver still yields a valid snapshot with `gpus: []`.
-//!
-//! TODO(phase-2+): AMD ROCm via `/sys/class/drm/card*/device/mem_info_*` and
-//! Intel DRM (i915/xe) `fdinfo` per-PID GPU memory attribution.
+//! Linux hardware collector primary platform.
 use crate::error::KestrelResult;
 use crate::hw::{cpu_usage, nvml_gpus, ram_snapshot, HardwareCollector, HardwareSnapshot, PidMemory};
 use crate::model::HostInfo;
@@ -14,11 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-/// Kernel page size on the supported architectures (x86_64, aarch64). The
-/// statm RSS field is in pages; a 64K-page aarch64 build would overcount 16×,
-/// which we accept as a documented limitation rather than pulling libc.
 const PAGE_SIZE: u64 = 4096;
-/// Upper bound on statm reads per snapshot (defensive: /proc can be huge).
 const MAX_PROCESSES: usize = 2048;
 /// Pseudo-filesystems never reported as model storage targets.
 const SKIPPED_FSTYPES: &[&str] = &[
@@ -45,8 +33,6 @@ impl Default for LinuxCollector {
 #[async_trait::async_trait]
 impl HardwareCollector for LinuxCollector {
     async fn collect(&self) -> KestrelResult<HardwareSnapshot> {
-        // Each probe is a handful of tiny blocking syscalls; nothing here is
-        // worth a spawn_blocking round-trip.
         let (ram_used_bytes, ram_total_bytes) = ram_snapshot();
         let (os_name, hostname, kernel) = crate::hw::system_identity();
         let (disk_used_bytes, disk_total_bytes) =
@@ -78,9 +64,6 @@ impl HardwareCollector for LinuxCollector {
         })
     }
 
-    /// Fast path (`status` / `ls` / `providers` / TUI ticks): NVML + RAM only.
-    /// Skips the mount statvfs sweep and the /proc RSS walk — both irrelevant
-    /// to the compact header and the dominant latency (NTFS/FUSE mounts).
     async fn collect_lean(&self) -> KestrelResult<HardwareSnapshot> {
         let (ram_used_bytes, ram_total_bytes) = ram_snapshot();
         let (os_name, hostname, kernel) = crate::hw::system_identity();
@@ -109,8 +92,6 @@ impl HardwareCollector for LinuxCollector {
     }
 }
 
-/// GPU memory held by processes kestrel cannot map to a known instance
-/// (zombie workers, browsers, crashed inference servers).
 fn unattributed_vram(
     gpus: &[crate::model::Gpu],
     pid_vram: &BTreeMap<u32, BTreeMap<u32, u64>>,
@@ -125,8 +106,6 @@ fn unattributed_vram(
         .sum()
 }
 
-/// Parse a synthetic `/proc/mounts` body → deduped (device, mount point) pairs
-/// for real filesystems, first mount wins per device (bind mounts drop out).
 fn parse_mounts(mounts: &str) -> Vec<(String, String)> {
     let mut seen_devices = HashSet::new();
     let mut out = Vec::new();
@@ -142,14 +121,11 @@ fn parse_mounts(mounts: &str) -> Vec<(String, String)> {
         if !seen_devices.insert(device.to_string()) {
             continue;
         }
-        // Unescape octal sequences the kernel uses for spaces/special chars
-        // (e.g. `/mnt/cool\040models` → `/mnt/cool models`).
         out.push((device.to_string(), unescape_mount(mount)));
     }
     out
 }
 
-/// Decode `\0nn` octal escapes from `/proc/mounts` path fields.
 fn unescape_mount(path: &str) -> String {
     if !path.contains('\\') {
         return path.to_string();
@@ -166,7 +142,6 @@ fn unescape_mount(path: &str) -> String {
             out.push(decoded);
             i += 4;
         } else {
-            // Not a valid escape: keep the backslash and every following char.
             out.push(c);
             i += 1;
         }
@@ -174,18 +149,11 @@ fn unescape_mount(path: &str) -> String {
     out
 }
 
-/// Parse one `/proc/[pid]/statm` line → resident bytes (field 2, in pages).
-/// `None` when the line is malformed or has fewer than 2 fields.
 fn parse_statm(line: &str) -> Option<u64> {
     let rss_pages = line.split_whitespace().nth(1)?;
     rss_pages.parse::<u64>().ok().map(|pages| pages.saturating_mul(PAGE_SIZE))
 }
 
-/// RSS per PID from `/proc/[pid]/statm`. Kernel threads report ~0 pages and
-/// are recorded as-is (tiny values); capped at [`MAX_PROCESSES`] reads per
-/// snapshot.</think>Now `macos.rs` and `windows.rs`:<tool_call>edit<arg_key>newString</arg_key><arg_value>/// RSS per PID from `/proc/[pid]/statm`. Kernel threads report ~0 pages and
-/// are recorded as-is (tiny values); capped at [`MAX_PROCESSES`] reads per
-/// snapshot.
 fn read_pid_rss() -> BTreeMap<u32, u64> {
     let mut out = BTreeMap::new();
     let Ok(entries) = fs::read_dir("/proc") else {
@@ -196,7 +164,7 @@ fn read_pid_rss() -> BTreeMap<u32, u64> {
             continue;
         };
         let Ok(statm) = fs::read_to_string(entry.path().join("statm")) else {
-            continue; // process exited between readdir and open
+            continue;
         };
         let Some(line) = statm.lines().next() else { continue };
         if let Some(rss) = parse_statm(line) {
@@ -206,7 +174,6 @@ fn read_pid_rss() -> BTreeMap<u32, u64> {
     out
 }
 
-/// Per-PID, per-GPU VRAM from NVML compute process tables.
 /// Empty when no NVIDIA driver is present (`Nvml::init` fails) — never panics.
 pub fn nvml_pid_vram() -> BTreeMap<u32, BTreeMap<u32, u64>> {
     use nvml_wrapper::enums::device::UsedGpuMemory;
@@ -221,7 +188,6 @@ pub fn nvml_pid_vram() -> BTreeMap<u32, BTreeMap<u32, u64>> {
         for p in procs {
             let bytes = match p.used_gpu_memory {
                 UsedGpuMemory::Used(b) => b,
-                // WDDM-style "unavailable" — nothing to attribute on Linux.
                 UsedGpuMemory::Unavailable => continue,
             };
             out.entry(p.pid).or_default().insert(i as u32, bytes);
@@ -230,9 +196,6 @@ pub fn nvml_pid_vram() -> BTreeMap<u32, BTreeMap<u32, u64>> {
     out
 }
 
-/// Mount point → free bytes. `/proc/mounts` supplies the allow-list of real
-/// local filesystems (deduped per device); sysinfo supplies the statvfs
-/// numbers. If `/proc/mounts` is unreadable, report every sysinfo disk.
 fn disk_free_map() -> BTreeMap<String, u64> {
     let allowed: Option<HashSet<String>> = fs::read_to_string("/proc/self/mounts").ok().map(
         |mounts| parse_mounts(&mounts).into_iter().map(|(_, mount)| mount).collect(),
@@ -251,8 +214,6 @@ fn disk_free_map() -> BTreeMap<String, u64> {
     out
 }
 
-/// Kept for future ROCm attribution: resolves the sysfs device directory of a
-/// DRM card (e.g. `/sys/class/drm/card0/device`).
 #[allow(dead_code)]
 fn drm_device_dir(card: &Path) -> Option<std::path::PathBuf> {
     fs::canonicalize(card.join("device")).ok()
@@ -279,8 +240,6 @@ tmpfs /mnt/cool\\040models tmpfs rw 0 0
     #[test]
     fn parse_mounts_filters_pseudo_fs_and_dedupes_devices() {
         let mounts = parse_mounts(SYNTHETIC_MOUNTS);
-        // proc/sysfs/devtmpfs/tmpfs/squashfs/overlay skipped; the second
-        // /dev/nvme0n1p2 bind-style mount deduped away.
         assert_eq!(
             mounts,
             vec![
@@ -293,11 +252,10 @@ tmpfs /mnt/cool\\040models tmpfs rw 0 0
 
     #[test]
     fn parse_statm_reads_rss_field() {
-        // "total 567 pages resident" → 567 × 4096 bytes.
         assert_eq!(parse_statm("1234 567 0 0 0 0 0"), Some(567 * 4096));
         assert_eq!(parse_statm("100 0 0 0 0 0 0"), Some(0));
-        assert_eq!(parse_statm("100"), None); // no RSS field
-        assert_eq!(parse_statm("abc def 0"), None); // not numeric
+        assert_eq!(parse_statm("100"), None);
+        assert_eq!(parse_statm("abc def 0"), None);
         assert_eq!(parse_statm(""), None);
     }
 
@@ -305,7 +263,7 @@ tmpfs /mnt/cool\\040models tmpfs rw 0 0
     fn unescape_mount_decodes_octal() {
         assert_eq!(unescape_mount("/mnt/cool\\040models"), "/mnt/cool models");
         assert_eq!(unescape_mount("/plain/path"), "/plain/path");
-        assert_eq!(unescape_mount("/broken\\999path"), "/broken\\999path"); // not octal → literal
+        assert_eq!(unescape_mount("/broken\\999path"), "/broken\\999path");
     }
 
     #[test]

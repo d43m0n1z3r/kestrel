@@ -1,10 +1,9 @@
-//! TOML config, XDG/OS paths, env overrides, profiles — `SPEC.md` §7.
+//! TOML config, XDG/OS paths, env overrides, profiles
 
 use crate::error::{KestrelError, KestrelResult};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// `~/.config/kestrel/config.toml`
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -16,7 +15,6 @@ pub struct Config {
     pub profiles: std::collections::BTreeMap<String, Profile>,
     #[serde(skip_serializing_if = "Alerts::is_default")]
     pub alerts: Alerts,
-    /// Custom adapter definitions loaded from `adapters/*.toml`.
     #[serde(skip)]
     pub adapters: Vec<CustomAdapter>,
 }
@@ -63,7 +61,6 @@ pub struct Scan {
 pub struct ProviderConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Overrides provider default / env-derived host.
     pub host: Option<String>,
     #[serde(default)]
     pub ports: Vec<u16>,
@@ -121,7 +118,7 @@ fn default_disk_free_min_gb() -> u64 {
     20
 }
 
-/// Declarative custom adapter — `SPEC.md` §7 plugin contract.
+/// Declarative custom adapter plugin contract.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CustomAdapter {
     pub id: String,
@@ -134,14 +131,10 @@ pub struct CustomAdapter {
     pub api_key_env: Option<String>,
     #[serde(default)]
     pub extra_model_dirs: Vec<String>,
-    /// Executable returning canonical JSON on stdout (alternative to HTTP polling).
     pub command: Option<String>,
 }
 
 impl Config {
-    /// XDG config path per OS: `~/.config/kestrel/config.toml` (Linux),
-    /// `~/Library/Application Support/kestrel/config.toml` (macOS),
-    /// `%APPDATA%\kestrel\config.toml` (Windows).
     pub fn path() -> PathBuf {
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
             if !xdg.is_empty() {
@@ -151,16 +144,13 @@ impl Config {
         dirs_fallback().join("kestrel").join("config.toml")
     }
 
-    /// TUI settings file (`tui.toml`, next to config.toml) — kept separate so
     /// saving a TUI preference never rewrites the user's hand-authored
-    /// config.toml.
     pub fn tui_prefs_path() -> PathBuf {
         let mut p = Self::path();
         p.set_file_name("tui.toml");
         p
     }
 
-    /// Write a commented starter config (used by `kestrel config init`).
     pub fn starter_toml() -> &'static str {
         r###"# kestrel configuration
 [general]
@@ -204,7 +194,6 @@ disk_free_min_gb = 20
         toml::from_str(&raw).map_err(|e| KestrelError::Config(format!("invalid TOML: {e}")))
     }
 
-    /// Directory holding `adapters/*.toml` custom plugins.
     pub fn adapters_dir() -> PathBuf {
         Self::path().parent().unwrap_or(Path::new(".")).join("adapters")
     }
@@ -228,11 +217,8 @@ disk_free_min_gb = 20
     }
 }
 
-/// Persistent TUI preferences (`tui.toml`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TuiPrefs {
-    /// Hardware refresh cadence in ms. One of 250 / 500 / 1000 / 2000 —
-    /// off-enum values snap to the nearest allowed step.
     #[serde(default = "default_hw_interval_ms")]
     pub hw_interval_ms: u64,
 }
@@ -284,7 +270,6 @@ impl TuiPrefs {
         Ok(())
     }
 
-    /// Cycle to the next allowed hardware interval step.
     pub fn cycle_hw_interval(&mut self) {
         let cur = self.hw_interval_ms;
         let next = HW_INTERVAL_STEPS
@@ -295,7 +280,6 @@ impl TuiPrefs {
         self.hw_interval_ms = next;
     }
 
-    /// Snap stored values onto the allowed enum.
     fn snap(&mut self) {
         if !HW_INTERVAL_STEPS.contains(&self.hw_interval_ms) {
             let best = HW_INTERVAL_STEPS
@@ -386,7 +370,6 @@ extra_model_dirs = ["~/kobold-models"]
 
     #[test]
     fn missing_file_loads_defaults() {
-        // Never touches the real HOME config: load() on garbage path still works.
         let cfg: Config = toml::from_str("").unwrap_or_default();
         assert_eq!(cfg.general.poll_interval_ms, 1000);
     }

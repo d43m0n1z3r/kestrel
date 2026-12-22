@@ -1,10 +1,4 @@
-//! Bench — standardized TTFT/tok/s micro-benchmark, OpenAI dialect (`SPEC.md` §6.F).
-//!
-//! One fixed prompt, streaming (`stream: true`) over `POST {base}/v1/chat/
-//! completions`; tokens are approximated as one per non-empty
-//! `choices[0].delta.content` chunk. Three runs; warm TTFT median, generation
-//! tok/s mean + p95. Cold-load and VRAM delta need orchestration beyond this
-//! pass and stay `None` until the daemon tracks them.
+//! Bench — standardized TTFT/tok/s micro-benchmark, OpenAI dialect.
 
 use crate::config::Config;
 use crate::error::{KestrelError, KestrelResult};
@@ -31,8 +25,6 @@ pub struct BenchReport {
     pub results: Vec<BenchResult>,
 }
 
-/// Nearest-rank percentile: sort, index = ceil(p/100·n) − 1 clamped into
-/// `0..n`. Empty input → `None`. (Mutates + sorts the slice.)
 pub fn percentiles(vals: &mut [f64], p: f64) -> Option<f64> {
     if vals.is_empty() {
         return None;
@@ -44,8 +36,6 @@ pub fn percentiles(vals: &mut [f64], p: f64) -> Option<f64> {
     Some(vals[idx])
 }
 
-/// Aggregate tok/s: Σtokens / Σelapsed over samples with positive elapsed.
-/// Empty (or all-nonpositive-elapsed) → `None`.
 pub fn compute_gen_tps(samples: &[(u64, f64)]) -> Option<f64> {
     let (tokens, elapsed): (u64, f64) = samples
         .iter()
@@ -57,7 +47,6 @@ pub fn compute_gen_tps(samples: &[(u64, f64)]) -> Option<f64> {
     Some(tokens as f64 / elapsed)
 }
 
-/// One streaming chat-completion run. Returns (tokens_after_first_chunk, ttft_ms, total_elapsed_sec).
 async fn stream_once(
     client: &reqwest::Client,
     base_url: &str,
@@ -86,12 +75,9 @@ async fn stream_once(
     let mut all_text = String::new();
     let mut body_buf: Vec<u8> = Vec::new();
     let mut resp = resp;
-    // Chunked read (available without reqwest's `stream` feature) so TTFT can
-    // be timed to the first complete SSE data line.
     while let Some(chunk) = resp.chunk().await? {
         let now_ms = started.elapsed().as_secs_f64() * 1000.0;
         body_buf.extend_from_slice(&chunk);
-        // Drain complete lines out of the buffer.
         loop {
             let Some(nl) = body_buf.iter().position(|&b| b == b'\n') else {
                 break;
@@ -104,7 +90,6 @@ async fn stream_once(
             all_text.push_str(&line);
         }
     }
-    // Remaining partial line (SSE always ends with \n, but be safe).
     if !body_buf.is_empty() {
         let rest = String::from_utf8_lossy(&body_buf).into_owned();
         if ttft_ms.is_none() && is_token_line(rest.trim_end_matches(['\r', '\n'])) {
@@ -122,7 +107,6 @@ async fn stream_once(
     ))
 }
 
-/// Does this SSE line carry a non-empty content delta?
 fn is_token_line(line: &str) -> bool {
     let Some(data) = line.strip_prefix("data:") else {
         return false;
@@ -141,14 +125,12 @@ fn is_token_line(line: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Count non-empty content-delta lines in a complete SSE body (≈ tokens).
 fn count_token_lines(body: &str) -> u64 {
     body.lines()
         .filter(|l| is_token_line(l))
         .count() as u64
 }
 
-/// Full 3-run bench of one model at `base_url`.
 pub async fn bench_once(base_url: &str, model: &str) -> KestrelResult<BenchResult> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
@@ -193,7 +175,6 @@ pub fn run() -> KestrelResult<BenchReport> {
     let cfg = Config::load();
     let rt = tokio::runtime::Runtime::new().map_err(|e| KestrelError::Runtime(e.to_string()))?;
     rt.block_on(async {
-        // First Ready loaded instance with a live endpoint is the bench target.
         for adapter in registry(&cfg) {
             let scan = match adapter.scan().await {
                 Ok(s) => s,
@@ -240,10 +221,8 @@ pub fn run() -> KestrelResult<BenchReport> {
 }
 
 // ---------------------------------------------------------------------------
-// Baselines (save/load for `bench` regression tracking + `compare`)
 // ---------------------------------------------------------------------------
 
-/// Default baseline dir: `~/.config/kestrel/bench/` (next to `config.toml`).
 pub fn baselines_dir(_cfg: &Config) -> PathBuf {
     crate::config::Config::path()
         .parent()
@@ -258,7 +237,6 @@ fn sanitize_model_key(model: &str) -> String {
         .collect()
 }
 
-/// Persist one bench result as pretty JSON under `dir/<model-key>.json`.
 pub fn save_baseline_in(dir: &std::path::Path, res: &BenchResult) -> KestrelResult<std::path::PathBuf> {
     std::fs::create_dir_all(dir)?;
     let path = dir.join(format!("{}.json", sanitize_model_key(&res.model)));
@@ -266,8 +244,6 @@ pub fn save_baseline_in(dir: &std::path::Path, res: &BenchResult) -> KestrelResu
     Ok(path)
 }
 
-/// Load the saved baseline for `model` (matched by its sanitized key).
-/// Missing file → `Ok(None)`; corrupt file → parse error surfaced.
 pub fn load_baseline_in(dir: &std::path::Path, model: &str) -> KestrelResult<Option<BenchResult>> {
     let path = dir.join(format!("{}.json", sanitize_model_key(model)));
     if !path.exists() {
@@ -277,7 +253,6 @@ pub fn load_baseline_in(dir: &std::path::Path, model: &str) -> KestrelResult<Opt
     Ok(Some(serde_json::from_str(&raw)?))
 }
 
-/// Thin wrappers using the default config dir.
 pub fn save_baseline(cfg: &Config, res: &BenchResult) -> KestrelResult<std::path::PathBuf> {
     save_baseline_in(&baselines_dir(cfg), res)
 }
@@ -287,7 +262,6 @@ pub fn load_baseline(cfg: &Config, model: &str) -> KestrelResult<Option<BenchRes
 }
 
 // ---------------------------------------------------------------------------
-// Tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -297,14 +271,13 @@ mod tests {
     #[test]
     fn percentiles_exact_values() {
         let mut v = vec![1.0, 2.0, 3.0, 4.0];
-        assert_eq!(percentiles(&mut v, 50.0), Some(2.0)); // ceil(2)−1 = 1
+        assert_eq!(percentiles(&mut v, 50.0), Some(2.0));
         let mut v = vec![1.0, 2.0, 3.0, 4.0];
-        assert_eq!(percentiles(&mut v, 95.0), Some(4.0)); // ceil(3.8)−1 = 3
+        assert_eq!(percentiles(&mut v, 95.0), Some(4.0));
         let mut v = vec![10.0];
         assert_eq!(percentiles(&mut v, 50.0), Some(10.0));
         assert_eq!(percentiles(&mut v, 95.0), Some(10.0));
         assert_eq!(percentiles(&mut [], 50.0), None);
-        // Unsorted input is sorted first.
         let mut v = vec![30.0, 10.0, 20.0];
         assert_eq!(percentiles(&mut v, 50.0), Some(20.0));
     }
@@ -314,7 +287,6 @@ mod tests {
         let samples = vec![(100u64, 10.0f64), (50, 5.0)];
         assert!((compute_gen_tps(&samples).unwrap() - 10.0).abs() < 1e-9);
         assert_eq!(compute_gen_tps(&[]), None);
-        // Zero / negative elapsed filtered out.
         assert_eq!(compute_gen_tps(&[(100, 0.0)]), None);
         assert_eq!(compute_gen_tps(&[(100, -1.0)]), None);
     }
@@ -324,7 +296,7 @@ mod tests {
         assert!(is_token_line(
             r#"data: {"choices":[{"delta":{"content":"Hi"}}]}"#
         ));
-        assert!(!is_token_line(r#"data: {"choices":[{"delta":{}}]}"#)); // empty content
+        assert!(!is_token_line(r#"data: {"choices":[{"delta":{}}]}"#));
         assert!(!is_token_line("data: [DONE]"));
         assert!(!is_token_line(": keepalive"));
         let body = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\

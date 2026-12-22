@@ -1,16 +1,10 @@
-//! GGUF header parser — reads magic/version/architecture/metadata KV pairs,
-//! tensor count and types, parameter count, context length, RoPE, head counts
-//! (for KV-cache estimation), chat template, tokenizer type, license.
-//! **Never loads tensor weights.**
-//!
-//! Format: https://github.com/ggml-org/ggml/blob/master/docs/gguf.md
+//! Zero-load GGUF binary header parser: metadata KV, tensor info, context/params extraction.
 
 use crate::error::{KestrelError, KestrelResult};
 use crate::model::{ModelAsset, ModelFormat};
 use std::io::Read;
 use std::path::Path;
 
-/// "GGUF" magic in little-endian file order.
 pub const MAGIC: &[u8; 4] = b"GGUF";
 
 #[derive(Debug, Clone, Default)]
@@ -79,7 +73,6 @@ impl<R: Read> Cursor<R> {
         Ok(b[0])
     }    fn string(&mut self) -> KestrelResult<String> {
         let len = self.u64le()? as usize;
-        // Sanity bound: metadata strings are small; refuse absurd reads.
         if len > 64 * 1024 * 1024 {
             return Err(KestrelError::Parse(format!("GGUF string length {len} too large")));
         }
@@ -89,7 +82,6 @@ impl<R: Read> Cursor<R> {
     }
 }
 
-/// Parse the GGUF header of `path` (header-only).
 pub fn read_header(path: &Path) -> KestrelResult<GgufHeader> {
     let f = std::fs::File::open(path)?;
     let mut c = Cursor { inner: std::io::BufReader::new(f) };
@@ -112,7 +104,6 @@ pub fn read_header(path: &Path) -> KestrelResult<GgufHeader> {
     for _ in 0..kv_count.min(100_000) {
         let key = c.string()?;
         let vtype = c.u32le()?;
-        // None = huge array (vocab tail) → stop; later KV pairs are not needed.
         let Some(value) = read_value(&mut c, vtype)? else { break };
         metadata.push((key, value));
     }
@@ -138,23 +129,18 @@ fn read_value<R: Read>(c: &mut Cursor<R>, vtype: u32) -> KestrelResult<Option<Gg
             }
             const MAX_DECODED: u64 = 1024;
             if count <= MAX_DECODED {
-                // Bounded arrays decode fully (rope sections, expert counts…).
                 let mut arr = Vec::with_capacity(count as usize);
                 for _ in 0..count {
                     arr.push(read_value(c, elem_type)?.expect("bounded array cannot abandon"));
                 }
                 GgufValue::Arr(arr)
             } else {
-                // Tokenizer vocabs are 100k+ element string arrays sitting at
-                // the tail of the KV section. Decoding/skipping them costs
                 // 100s of ms for data we never use, so decode a small prefix
-                // and abandon the rest of the header (everything after a
-                // vocab array is tensor info / tokenizer tail — not needed).
                 let mut arr = Vec::with_capacity(32);
                 for _ in 0..32 {
                     arr.push(read_value(c, elem_type)?.expect("bounded prefix cannot abandon"));
                 }
-                return Ok(None); // signal: stop reading the header here
+                return Ok(None);
             }
         }
         10 => GgufValue::U64(c.u64le()?),
@@ -170,8 +156,6 @@ fn le_u16<R: Read>(c: &mut Cursor<R>) -> KestrelResult<u16> {
     Ok(u16::from_le_bytes(b))
 }
 
-/// `general.size_label` → billions of params: `"4B"` → 4.0, `"4.3B"` → 4.3,
-/// `"0.6B"` → 0.6, `"8x7B"` (experts × size) → 56.0. `None` when unparseable.
 fn size_label_params(label: &str) -> Option<f64> {
     let lower = label.trim().to_lowercase();
     let num = |s: &str| s.trim().parse::<f64>().ok();
@@ -184,7 +168,6 @@ fn size_label_params(label: &str) -> Option<f64> {
     None
 }
 
-/// Parse a `.gguf` file into a `ModelAsset` (header + metadata only).
 pub fn parse(path: &Path) -> KestrelResult<ModelAsset> {
     let header = read_header(path)?;
     let md = |k: &str| {
@@ -217,15 +200,12 @@ pub fn parse(path: &Path) -> KestrelResult<ModelAsset> {
     let param_count_b = mdu("general.parameter_count")
         .map(|p| p as f64 / 1e9)
         .or_else(|| {
-            // Parameter count sometimes split hi/lo u32 pair
             let hi = mdu("general.parameter_count.hi").unwrap_or(0) as u64;
             let lo = mdu("general.parameter_count.lo").unwrap_or(0) as u64;
             let v = (hi << 32) | lo;
             if v > 0 { Some(v as f64 / 1e9) } else { None }
         })
         .or_else(|| {
-            // Many quantized exports only carry the size label ("4B",
-            // "4.3B", "8x7B" — observed on Ternary-Bonsai Q2_0).
             md("general.size_label").and_then(|s| size_label_params(&s))
         });
 
@@ -236,7 +216,7 @@ pub fn parse(path: &Path) -> KestrelResult<ModelAsset> {
             ModelFormat::Gguf,
             family.as_deref(),
             quantization.as_deref(),
-            None, // hash filled in later by storage layer (sampled BLAKE3)
+            None,
         ),
         display_name: name.unwrap_or_else(|| "unnamed".into()),
         provider_refs: Vec::new(),
@@ -267,15 +247,6 @@ pub fn parse(path: &Path) -> KestrelResult<ModelAsset> {
     Ok(asset)
 }
 
-/// Capabilities + modalities from GGUF metadata — header-only, no model load.
-///
-/// - Modalities come from encoder metadata keys (`clip.has_vision_encoder`,
-///   `<arch>.vision_*`, `<arch>.audio_*`): multimodal GGUFs carry these even
-///   when the projector ships as a separate mmproj file.
-/// - Capabilities are inferred from the chat template (`tokenizer.chat_template`
-///   and siblings — tool loops, reasoning markers, FIM tokens, JSON-schema
-///   mentions). Template text lives BEFORE the tokenizer vocab array, so the
-///   header reader still has it after the vocab cutoff.
 fn detect_capabilities(
     header: &GgufHeader,
 ) -> (Vec<crate::model::ModelCapability>, Vec<crate::model::Modality>) {
@@ -295,8 +266,6 @@ fn detect_capabilities(
         modalities.push(Modality::AudioStt);
     }
 
-    // All chat-template-ish metadata (some models store separate tool/system
-    // templates under keys like `tokenizer.chat_template.tool_use`).
     let mut template = String::new();
     for (k, v) in &header.metadata {
         if k.contains("chat_template") {
@@ -347,12 +316,11 @@ mod tests {
         assert!(read_header(&p).is_err());
     }
 
-    /// Minimal valid GGUF encoder for capability-detection tests.
     fn gguf_bytes(kvs: &[(&str, GgufValue)]) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&3u32.to_le_bytes()); // version
-        out.extend_from_slice(&0u64.to_le_bytes()); // tensor count
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
         out.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
         for (key, val) in kvs {
             let kb = key.as_bytes();
@@ -360,7 +328,7 @@ mod tests {
             out.extend_from_slice(kb);
             match val {
                 GgufValue::Str(s) => {
-                    out.extend_from_slice(&8u32.to_le_bytes()); // type 8 = string
+                    out.extend_from_slice(&8u32.to_le_bytes());
                     out.extend_from_slice(&(s.len() as u64).to_le_bytes());
                     out.extend_from_slice(s.as_bytes());
                 }

@@ -1,8 +1,4 @@
-//! vLLM (`:8000`, OpenAI + Prometheus metrics) — adapter implementing `ProviderAdapter`.
-//!
-//! Live-only discovery: `/v1/models` for loaded model ids, `/metrics` for
-//! Prometheus counters. Unreachable / auth-required servers are reported via
-//! `Provider.status`, never silently dropped.
+//! vLLM adapter: OpenAI-dialect probe, Prometheus metrics, auth-state detection.
 
 use crate::config::Config;
 use crate::error::{KestrelError, KestrelResult};
@@ -33,7 +29,7 @@ impl VllmAdapter {
     }
 }
 
-/// 2s-timeout loopback client (SPEC: short timeouts, configured hosts only).
+/// 2s-timeout loopback client (short loopback timeouts, configured hosts only).
 pub(crate) fn http_client() -> KestrelResult<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(2))
@@ -41,8 +37,6 @@ pub(crate) fn http_client() -> KestrelResult<reqwest::Client> {
         .map_err(|e| KestrelError::Runtime(format!("http client build: {e}")))
 }
 
-/// Parse Prometheus text exposition into `metric -> value`.
-/// Lines: `name{label="v"} value` — comments (`#`) skipped, **last value wins**.
 pub fn parse_prometheus(text: &str) -> BTreeMap<String, f64> {
     let mut out = BTreeMap::new();
     for line in text.lines() {
@@ -54,7 +48,6 @@ pub fn parse_prometheus(text: &str) -> BTreeMap<String, f64> {
         let (Some(name_raw), Some(val_raw)) = (parts.next(), parts.next()) else {
             continue;
         };
-        // Strip label braces: `vllm:num_requests_running{model="x"}` → bare name.
         let name = match name_raw.find('{') {
             Some(i) => &name_raw[..i],
             None => name_raw,
@@ -69,7 +62,6 @@ pub fn parse_prometheus(text: &str) -> BTreeMap<String, f64> {
     out
 }
 
-/// Extract `data[].id` from an OpenAI-compatible `/v1/models` payload.
 pub fn extract_model_ids(v: &serde_json::Value) -> Vec<String> {
     v.get("data")
         .and_then(|d| d.as_array())
@@ -82,14 +74,12 @@ pub fn extract_model_ids(v: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Port from a `http://host:port/...` base URL.
 pub(crate) fn port_of(base: &str) -> Option<u16> {
     let after_scheme = base.split("://").nth(1).unwrap_or(base);
     let hostport = after_scheme.split('/').next().unwrap_or(after_scheme);
     hostport.rsplit_once(':').and_then(|(_, p)| p.parse().ok())
 }
 
-/// Bind address heuristic from the configured host literal (doctor audits `0.0.0.0`).
 pub(crate) fn bind_addr_of(base: &str) -> String {
     if base.contains("0.0.0.0") {
         "0.0.0.0".to_string()
@@ -109,7 +99,6 @@ fn provider_row(base: &str, status: ProviderStatus) -> Provider {
         port: port_of(base),
         base_urls: vec![base.to_string()],
         api_dialects: vec![ApiDialect::Openai],
-        // vLLM partial `--api-key` coverage is doctor's audit job; unknown here.
         auth_enabled: None,
         capabilities: Capability::LIST_LIVE
             .union(Capability::LOAD)
@@ -149,7 +138,6 @@ impl ProviderAdapter for VllmAdapter {
             Err(_) => (ProviderStatus::Degraded, Vec::new()),
         };
 
-        // Best-effort Prometheus metrics (unauthenticated endpoints are doctor's job).
         let metrics = match http.get(format!("{base}/metrics")).send().await {
             Ok(r) if r.status().as_u16() == 200 => r
                 .text()
@@ -182,7 +170,6 @@ impl ProviderAdapter for VllmAdapter {
                 slots_total: None,
                 slots_busy,
                 keep_alive_expires_at: None,
-                // Cannot derive throughput without a delta window — leave None.
                 prompt_tps: None,
                 gen_tps: None,
                 ttft_ms: None,

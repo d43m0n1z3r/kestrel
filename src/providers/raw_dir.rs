@@ -1,11 +1,4 @@
-//! Loose weights & multimodal folders — adapter implementing `ProviderAdapter`.
-//!
-//! Scans configured dirs (`[scan] extra_dirs` + `[providers.raw_dir]
-//! extra_model_dirs`) header-only. Files with a weights extension that fail
-//! to parse become `IntegrityStatus::Corrupt` synthetic assets — a scan never
-//! crashes and never loads tensor weights. `ignore_globs` are applied
-//! minimally: the literal fragments of each glob (e.g. `**/tmp/**` →
-//! `/tmp/`) must all appear in the path to skip it.
+//! Raw directory adapter: header-only scan of loose weights (gguf/safetensors/mlx/...).
 
 use crate::config::Config;
 use crate::error::KestrelResult;
@@ -38,7 +31,6 @@ impl RawDirAdapter {
     }
 }
 
-/// Literal fragments of a glob: `**/tmp/**` → ["/tmp/"], `**/.git/**` → ["/.git/"].
 pub fn glob_literal_parts(glob: &str) -> Vec<String> {
     glob.split('*')
         .filter(|s| !s.is_empty())
@@ -46,7 +38,6 @@ pub fn glob_literal_parts(glob: &str) -> Vec<String> {
         .collect()
 }
 
-/// A path is ignored when every literal fragment of the glob occurs in it.
 pub fn is_ignored(path: &Path, ignore_globs: &[String]) -> bool {
     let s = path.to_string_lossy();
     ignore_globs
@@ -54,7 +45,6 @@ pub fn is_ignored(path: &Path, ignore_globs: &[String]) -> bool {
         .any(|glob| glob_literal_parts(glob).iter().all(|part| s.contains(part.as_str())))
 }
 
-/// Walk one dir (no symlink following), skipping ignored paths, capped by budget.
 fn scan_dir_filtered(
     dir: &Path,
     ignore_globs: &[String],
@@ -109,7 +99,7 @@ impl ProviderAdapter for RawDirAdapter {
     }
 
     async fn scan(&self) -> KestrelResult<ProviderScan> {
-        // No dirs configured → no provider row (no cwd fallback, per SPEC §5).
+        // No dirs configured → no provider row (no cwd fallback, per.
         if self.dirs.is_empty() {
             return Ok(ProviderScan::default());
         }
@@ -180,7 +170,6 @@ mod tests {
         assert!(is_ignored(Path::new("/data/tmp/cache/model.gguf"), &globs));
         assert!(is_ignored(Path::new("/data/repo/.git/x.gguf"), &globs));
         assert!(!is_ignored(Path::new("/data/models/model.gguf"), &globs));
-        // /data/tmpx/ does NOT contain the literal "/tmp/".
         assert!(!is_ignored(Path::new("/data/tmpx/model.gguf"), &globs));
     }
 
@@ -207,7 +196,6 @@ mod tests {
     #[test]
     fn ignore_globs_skip_matching_subtrees() {
         // NOTE: tempfile dirs live under /tmp on Linux, so a `**/tmp/**` glob
-        // would match the tempdir root itself — use a neutral subdir name.
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("good.safetensors"), valid_safetensors_bytes()).unwrap();
         let skip = dir.path().join("skipme");

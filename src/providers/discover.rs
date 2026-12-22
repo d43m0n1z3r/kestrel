@@ -1,16 +1,9 @@
-//! Process/cmdline/listening-loopback-socket scanner — `SPEC.md` §5
-//! ("Non-Default Port Discovery").
-//!
-//! Linux `/proc`-based: parses `/proc/<pid>/cmdline` (NUL-separated) for known
-//! server executables and `/proc/net/tcp{,6}` for listening loopback sockets.
-//! Only safe non-secret flags are surfaced — `--api-key` is recorded as a
-//! boolean, never its value.
+//! Process/cmdline/listening-loopback-socket scanner
 
 use crate::error::KestrelResult;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-/// Basenames (substring match) of executables that look like local AI servers.
 const SERVER_NEEDLES: &[&str] = &[
     "llama-server",
     "llama-cli",
@@ -21,36 +14,29 @@ const SERVER_NEEDLES: &[&str] = &[
     "koboldcpp",
 ];
 
-/// Upper bound on reported servers per scan (runaway-`/proc` guard).
 const MAX_SERVERS: usize = 512;
 
-/// One process that looks like a local AI server.
 #[derive(Debug, Clone, Default)]
 pub struct RunningServer {
     pub pid: u32,
-    /// e.g. `llama-server`, `ollama` — basename of argv[0].
     pub exe_hint: String,
     pub port: Option<u16>,
     /// Parsed safe non-secret flags (never includes `--api-key` values).
     pub model_arg: Option<String>,
     pub ctx_arg: Option<u64>,
     pub bind_addr: Option<String>,
-    /// `--alias <s>` value (llama-server).
     pub alias: Option<String>,
-    /// `-ngl <int>` / `--n-gpu-layers <int>` (llama-server).
     pub ngl: Option<u64>,
     /// Presence of `--api-key` — boolean only, the value is never read.
     pub has_api_key: bool,
 }
 
-/// `$HOME`, tolerating unset env (service accounts, containers).
 pub fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
 }
 
-/// Scan `/proc` for processes that look like local AI servers.
 pub fn scan_processes() -> KestrelResult<Vec<RunningServer>> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -59,11 +45,11 @@ pub fn scan_processes() -> KestrelResult<Vec<RunningServer>> {
     for entry in entries.flatten() {
         let pid: u32 = match entry.file_name().to_string_lossy().parse() {
             Ok(p) => p,
-            Err(_) => continue, // /proc/<pid> only
+            Err(_) => continue,
         };
         let cmdline = match read_cmdline(pid) {
             Some(c) if !c.is_empty() => c,
-            _ => continue, // kernel threads / unreadable: skip silently
+            _ => continue,
         };
         let exe_hint = cmdline
             .first()
@@ -81,7 +67,6 @@ pub fn scan_processes() -> KestrelResult<Vec<RunningServer>> {
 
         let flags = parse_server_flags(&cmdline);
         let port = flags.port.or_else(|| {
-            // Ollama takes its port from OLLAMA_HOST (e.g. `:11435`), not argv.
             if exe_hint.contains("ollama") {
                 env_of(pid, "OLLAMA_HOST").and_then(|h| host_port(&h))
             } else {
@@ -89,10 +74,6 @@ pub fn scan_processes() -> KestrelResult<Vec<RunningServer>> {
             }
         });
 
-        // Ollama spawns its own llama-server children for loaded models —
-        // those are already reported by the ollama adapter via /api/ps.
-        // Reporting them again as llama.cpp instances produced confusing
-        // duplicate rows (`sha256-…` blob paths). Detect via parent cmdline.
         if is_ollama_child(pid) {
             continue;
         }
@@ -116,12 +97,9 @@ pub fn scan_processes() -> KestrelResult<Vec<RunningServer>> {
     Ok(out)
 }
 
-/// True when `pid`'s parent is the ollama server (its internal llama-server
 /// workers must not double-report as llama.cpp instances).
 fn is_ollama_child(pid: u32) -> bool {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-    // /proc/pid/stat field 4 = ppid (fields 1-2 are "pid (comm)" and comm may
-    // contain spaces/parens — split from the LAST ')').
     let Some(rest) = stat.rsplit_once(')').map(|(_, r)| r) else {
         return false;
     };
@@ -134,8 +112,6 @@ fn is_ollama_child(pid: u32) -> bool {
     parent_cmd.contains("ollama")
 }
 
-/// Walk up the ppid chain (max 4 levels) looking for an ollama process.
-/// Covers ollama's runner workers (`ollama serve` → runner child), which are
 /// llama.cpp-derived servers that must never surface as llama.cpp instances.
 pub fn is_ollama_family(pid: u32) -> bool {
     let mut current = pid;
@@ -160,8 +136,6 @@ pub fn is_ollama_family(pid: u32) -> bool {
     false
 }
 
-/// Map listening-socket inode → owning pid via `/proc/<pid>/fd` links.
-/// Only same-user processes are attributable (other users' fd dirs are
 /// unreadable) — callers must treat it as best-effort.
 pub fn socket_inode_owners() -> std::collections::HashMap<u32, u32> {
     let mut out = std::collections::HashMap::new();
@@ -174,7 +148,7 @@ pub fn socket_inode_owners() -> std::collections::HashMap<u32, u32> {
             Err(_) => continue,
         };
         let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else {
-            continue; // other user / vanished process
+            continue;
         };
         for fd in fds.flatten() {
             let Ok(target) = std::fs::read_link(fd.path()) else { continue };
@@ -201,7 +175,6 @@ struct ServerFlags {
     has_api_key: bool,
 }
 
-/// Parse safe flags out of one argv, handling both `--flag value` and
 /// `--flag=value` forms. Secret values (`--api-key`) are never stored.
 fn parse_server_flags(argv: &[String]) -> ServerFlags {
     let mut f = ServerFlags {
@@ -212,7 +185,7 @@ fn parse_server_flags(argv: &[String]) -> ServerFlags {
         port: None,
         has_api_key: false,
     };
-    let mut i = 1; // skip argv[0]
+    let mut i = 1;
     while i < argv.len() {
         let arg = &argv[i];
         let (name, inline_val) = match arg.split_once('=') {
@@ -221,7 +194,6 @@ fn parse_server_flags(argv: &[String]) -> ServerFlags {
         };
         let mut consumed_next = false;
         let next = || {
-            // closure over i would fight the borrow checker; handled below
             argv.get(i + 1).cloned()
         };
         let val = inline_val.clone().or_else(|| {
@@ -238,7 +210,7 @@ fn parse_server_flags(argv: &[String]) -> ServerFlags {
             "-ngl" | "--n-gpu-layers" | "--gpu-layers" => f.ngl = val.and_then(|v| v.parse().ok()),
             "--alias" => f.alias = val,
             "-p" | "--port" => f.port = val.and_then(|v| v.parse().ok()),
-            "--api-key" => f.has_api_key = true, // value deliberately discarded
+            "--api-key" => f.has_api_key = true,
             _ => {}
         }
         i += 1 + usize::from(consumed_next && inline_val.is_none());
@@ -246,7 +218,6 @@ fn parse_server_flags(argv: &[String]) -> ServerFlags {
     f
 }
 
-/// Read `/proc/<pid>/cmdline` as an argv vector (NUL-separated).
 pub fn read_cmdline(pid: u32) -> Option<Vec<String>> {
     let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     Some(
@@ -257,7 +228,6 @@ pub fn read_cmdline(pid: u32) -> Option<Vec<String>> {
     )
 }
 
-/// Extract one env var from `/proc/<pid>/environ` (same-user only).
 fn env_of(pid: u32, key: &str) -> Option<String> {
     let raw = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
     raw.split(|b| *b == 0)
@@ -270,32 +240,21 @@ fn env_of(pid: u32, key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// Last `:`-separated segment of an `host:port` value parsed as a port.
-/// Handles bare `:11435`, `127.0.0.1:11435`, `0.0.0.0:11435`.
 fn host_port(host: &str) -> Option<u16> {
     host.rsplit(':').next()?.parse().ok()
 }
 
 // ---------------------------------------------------------------------------
-// /proc/net/tcp{,6} listening-socket scan
 // ---------------------------------------------------------------------------
 
-/// One parsed `/proc/net/tcp{,6}` line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SockEntry {
     pub inode: u32,
     pub port: u16,
-    /// Local address exactly as `/proc` prints it (hex, little-endian per
-    /// 32-bit word): `0100007F` = 127.0.0.1, 32 chars for IPv6.
     pub addr_hex: String,
-    /// Socket state nibble, e.g. `0A` = LISTEN.
     pub state_hex: String,
 }
 
-/// Parse one `/proc/net/tcp{,6}` data line.
-///
-/// Column layout: `sl local_address rem_address st tx:rx tr:tm->when retrnsmt
-/// uid timeout inode ...`. Returns `None` for headers/garbage.
 pub fn parse_line(line: &str) -> Option<SockEntry> {
     let cols: Vec<&str> = line.split_whitespace().collect();
     if cols.len() < 10 {
@@ -323,13 +282,6 @@ pub fn parse_line(line: &str) -> Option<SockEntry> {
     })
 }
 
-/// True when `addr_hex` (as printed by `/proc`) is loopback or wildcard.
-///
-/// IPv4 words and each IPv6 32-bit group are stored **little-endian**, so:
-/// - `127.0.0.1` → `0100007F`
-/// - `0.0.0.0`   → `00000000`
-/// - `::1`       → `00000000000000000000000001000000`
-/// - `::`        → all zeros
 pub fn is_local_addr(addr_hex: &str) -> bool {
     match addr_hex.len() {
         8 => matches!(addr_hex, "0100007F" | "00000000"),
@@ -341,18 +293,15 @@ pub fn is_local_addr(addr_hex: &str) -> bool {
     }
 }
 
-/// Scan `/proc/net/tcp` + `/proc/net/tcp6` for LISTEN sockets bound to the
-/// local machine. Returns `(inode, port)` pairs.
 pub fn scan_listening_ports() -> KestrelResult<Vec<(u32, u16)>> {
     let mut out: Vec<(u32, u16)> = Vec::new();
     let mut seen: BTreeSet<(u32, u16)> = BTreeSet::new();
     for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
         let content = match std::fs::read_to_string(path) {
             Ok(c) => c,
-            Err(_) => continue, // tcp6 may be unavailable: skip silently
+            Err(_) => continue,
         };
         for line in content.lines().skip(1) {
-            // skip(1): header line
             let Some(e) = parse_line(line) else { continue };
             if e.state_hex != "0A" || !is_local_addr(&e.addr_hex) {
                 continue;
@@ -378,8 +327,8 @@ mod tests {
     fn parse_v4_listen_line() {
         let e = parse_line(V4_LISTEN).expect("v4 listen line parses");
         assert_eq!(e.inode, 223567);
-        assert_eq!(e.port, 8080); // 0x1F90
-        assert_eq!(e.addr_hex, "0100007F"); // 127.0.0.1 little-endian
+        assert_eq!(e.port, 8080);
+        assert_eq!(e.addr_hex, "0100007F");
         assert_eq!(e.state_hex, "0A");
         assert!(is_local_addr(&e.addr_hex));
         assert!(e.state_hex == "0A");
@@ -415,13 +364,12 @@ mod tests {
     #[test]
     fn remote_and_nonlocal_addrs_rejected() {
         let e = parse_line(V4_ESTAB).unwrap();
-        // remote end is 127.0.0.1 too, but state != LISTEN; local still 0100007F.
         // A non-local address must fail is_local_addr:
         assert!(!is_local_addr("8_dont_match"));
         let _ = e;
         assert!(!is_local_addr("DEADBEEF"));
         assert!(!is_local_addr("DEADBEEFDEADBEEFDEADBEEFDEADBEEF"));
-        assert!(!is_local_addr("01")); // wrong width
+        assert!(!is_local_addr("01"));
     }
 
     #[test]

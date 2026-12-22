@@ -1,15 +1,4 @@
-//! Hugging Face Hub / Xet / Transformers / MLX caches — adapter implementing
-//! `ProviderAdapter`. Disk-only (no HTTP).
-//!
-//! Cache-root precedence (SPEC §5, verified by unit tests):
-//! `HF_HUB_CACHE` → `HUGGINGFACE_HUB_CACHE` → `$HF_HOME/hub` →
-//! `$XDG_CACHE_HOME/huggingface/hub` → `~/.cache/huggingface/hub`.
-//!
-//! Layout: `hub/models--Org--Name/snapshots/<commit>/<files>` where files are
-//! symlinks into `blobs/<sha>` (possibly xet-backed). Broken symlinks surface
-//! as `IntegrityStatus::BrokenSymlink` assets and flip the provider to
-//! `Degraded`. `unique_bytes` dedupes by resolved blob path within one scan
-//! pass: the first link to a blob counts its full size, later links count 0.
+//! Hugging Face Hub cache adapter: env-precedence resolver, symlink/Xet handling, integrity.
 
 use crate::config::Config;
 use crate::error::KestrelResult;
@@ -27,7 +16,6 @@ const MAX_FILES: usize = 4000;
 
 #[derive(Debug, Clone)]
 pub struct HfCacheAdapter {
-    /// Additional cache dirs from `[providers.hf_cache] extra_model_dirs`.
     extra_model_dirs: Vec<String>,
 }
 
@@ -44,17 +32,13 @@ impl HfCacheAdapter {
 }
 
 // ---------------------------------------------------------------------------
-// Cache-root resolution
 // ---------------------------------------------------------------------------
 
-/// Resolve the HF hub cache root from the live process environment.
 pub fn resolve_cache_root() -> PathBuf {
     resolve_cache_root_with(&|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
 }
 
-/// Testable core: takes an env-var lookup override.
 pub fn resolve_cache_root_with(env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
-    // Empty-string values are treated as unset (spec test contract).
     let get = |key: &str| env(key).filter(|v| !v.is_empty());
     if let Some(p) = get("HF_HUB_CACHE") {
         return PathBuf::from(p);
@@ -74,7 +58,6 @@ pub fn resolve_cache_root_with(env: &dyn Fn(&str) -> Option<String>) -> PathBuf 
     Path::new(&home).join(".cache").join("huggingface").join("hub")
 }
 
-/// `models--Org--Name` → `Org/Name` (HF only encodes `/` as `--`).
 fn repo_id_from(dir_name: &str) -> Option<String> {
     let rest = dir_name.strip_prefix("models--")?;
     if rest.is_empty() {
@@ -87,7 +70,6 @@ fn repo_id_from(dir_name: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Scanning
 // ---------------------------------------------------------------------------
 
 fn provider_row(status: ProviderStatus) -> Provider {
@@ -106,7 +88,6 @@ fn provider_row(status: ProviderStatus) -> Provider {
     }
 }
 
-/// One full disk pass over a hub root. Returns assets + broken-symlink count.
 fn scan_tree(root: &Path) -> (Vec<ModelAsset>, usize) {
     let mut assets = Vec::new();
     let mut broken = 0usize;
@@ -168,8 +149,6 @@ fn scan_snapshot_dir(
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    // Deterministic order (read_dir is arbitrary): sort by file name so
-    // unique_bytes attribution and --json output are reproducible.
     let mut names: Vec<std::fs::DirEntry> = entries.flatten().collect();
     names.sort_by_key(|e| e.file_name());
     for entry in names {
@@ -179,7 +158,6 @@ fn scan_snapshot_dir(
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         if path.is_dir() {
-            // Nested snapshot layout (subfolders per architecture / onnx dirs).
             scan_snapshot_dir(&path, repo_id, seen_blobs, assets, broken, budget);
             continue;
         }
@@ -188,8 +166,7 @@ fn scan_snapshot_dir(
         }
         *budget -= 1;
 
-        // Symlink resolution: HF snapshot files are symlinks into blobs/.
-        let meta_follow = std::fs::metadata(&path); // follows symlinks
+        let meta_follow = std::fs::metadata(&path);
         let is_symlink = std::fs::symlink_metadata(&path)
             .map(|m| m.file_type().is_symlink())
             .unwrap_or(false);
@@ -213,7 +190,6 @@ fn scan_snapshot_dir(
             crate::parsers::integrity_of(&path)
         };
 
-        // unique_bytes: dedupe by canonical (resolved) path within this scan pass.
         let canonical = std::fs::canonicalize(&path).ok();
         let already_counted = canonical
             .as_ref()
@@ -239,7 +215,6 @@ fn scan_snapshot_dir(
     }
 }
 
-/// Minimal asset for files we cannot parse (or cannot even stat).
 fn synthetic_asset(
     path: &Path,
     repo_id: &str,
@@ -282,7 +257,6 @@ fn synthetic_asset(
     }
 }
 
-/// Scan extra configured dirs with the same snapshot-style rules (flat walk).
 fn scan_extra_dirs(dirs: &[String], assets: &mut Vec<ModelAsset>) {
     let mut seen_blobs: HashSet<PathBuf> = HashSet::new();
     let mut broken = 0usize;
@@ -334,7 +308,6 @@ impl ProviderAdapter for HfCacheAdapter {
         scan_extra_dirs(&self.extra_model_dirs, &mut assets);
 
         if assets.is_empty() && broken == 0 && !root_exists && self.extra_model_dirs.is_empty() {
-            // Nothing installed and nothing configured — no provider row.
             return Ok(ProviderScan::default());
         }
 
@@ -361,7 +334,6 @@ impl ProviderAdapter for HfCacheAdapter {
 mod tests {
     use super::*;
 
-    // -- precedence ---------------------------------------------------------
 
     #[test]
     fn hf_hub_cache_wins_over_everything() {
@@ -447,7 +419,6 @@ mod tests {
         assert_eq!(resolve_cache_root_with(&env), PathBuf::from("/home/hf/hub"));
     }
 
-    // -- repo id decoding ----------------------------------------------------
 
     #[test]
     fn repo_id_decodes_models_dash_dash() {
@@ -457,7 +428,6 @@ mod tests {
         assert_eq!(repo_id_from("models--"), None);
     }
 
-    // -- synthetic tree scan ---------------------------------------------------
 
     fn valid_safetensors_bytes() -> Vec<u8> {
         let json = br#"{"weight":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]}}"#;
@@ -484,13 +454,11 @@ mod tests {
         std::os::unix::fs::symlink("../../blobs/sha123", snap.join("model.safetensors")).unwrap();
         // Second link to the same blob: unique_bytes must be 0.
         std::os::unix::fs::symlink("../../blobs/sha123", snap.join("copy.safetensors")).unwrap();
-        // Broken symlink: target does not exist.
         std::os::unix::fs::symlink("../../blobs/missing", snap.join("broken.safetensors")).unwrap();
 
         let (assets, broken) = scan_tree(&root);
         assert_eq!(broken, 1, "broken symlink counted");
 
-        // Look up by physical file name — display_name semantics differ per parser.
         let by_name = |n: &str| {
             assets
                 .iter()
@@ -508,8 +476,6 @@ mod tests {
         assert_eq!(main.apparent_bytes, blob.len() as u64);
         assert_eq!(main.format, ModelFormat::Safetensors);
 
-        // Invariant: the shared blob's size is attributed exactly once across
-        // both links (scan order determines which link carries it).
         let copy = by_name("copy.safetensors");
         assert_eq!(
             main.unique_bytes + copy.unique_bytes,
@@ -525,7 +491,6 @@ mod tests {
         assert_eq!(brk.integrity_status, IntegrityStatus::BrokenSymlink);
         assert_eq!(brk.apparent_bytes, 0);
 
-        // Refs carry the decoded repo id and the commit lands in storage_paths.
         assert_eq!(main.provider_refs[0].local_ref, "Acme/TinyLM");
         assert_eq!(main.provider_refs[0].provider_id, "hf_cache");
         assert!(main.storage_paths[0].components().any(|c| c.as_os_str() == "abc123commit"));

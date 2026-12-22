@@ -1,16 +1,4 @@
-//! [feature = "proxy"] — 127.0.0.1-only OpenAI/Anthropic unified router
-//! (phase 3, behind `proxy` feature; SPEC §6.G).
-//!
-//! Forwarding by model name/alias across all detected providers:
-//! - `POST /v1/chat/completions` → routed to the provider serving `model`
-//!   (OpenAI dialect: ollama, llama.cpp, vLLM, SGLang, LocalAI, …)
-//! - `POST /v1/messages` → routed to providers exposing the Anthropic dialect
-//! - `GET /v1/models` → aggregated model list across providers
-//! - `GET /stats` → per-model request counts + latency telemetry (SQLite)
-//!
-//! Auto-wake on demand: an ollama target that is not resident is warmed via
-//! `/api/generate` before forwarding. Idle TTL eviction: models idle longer
-//! than `--ttl` are evicted (keep_alive: 0). Loopback bind only.
+//! Opt-in router (feature "proxy"): 127.0.0.1 OpenAI/Anthropic forwarding with auto-wake + TTL.
 
 use crate::config::Config;
 use crate::error::KestrelResult;
@@ -28,35 +16,28 @@ use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
 // ---------------------------------------------------------------------------
-// Routing state
 // ---------------------------------------------------------------------------
 
-/// Where a model lives and how to talk to it.
 #[derive(Debug, Clone)]
 pub struct Target {
     pub model_id: String,
     pub provider_id: String,
     pub base_url: String,
     pub dialect: ApiDialect,
-    /// ollama targets can be auto-woken / TTL-evicted.
     pub wakeable: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct ProxyConfig {
     pub port: u16,
-    /// Idle TTL before eviction (ollama `keep_alive: 0`).
     pub ttl: Duration,
     pub db: PathBuf,
 }
 
 #[derive(Default)]
 struct Inner {
-    /// model_id (lowercased) → routing target.
     routes: HashMap<String, Target>,
-    /// model_id → last request instant (TTL eviction).
     last_used: HashMap<String, Instant>,
-    /// model_id → (requests, total_latency_ms, errors) since proxy start.
     stats: HashMap<String, (u64, u64, u64)>,
 }
 
@@ -68,15 +49,12 @@ struct ProxyState {
 }
 
 // ---------------------------------------------------------------------------
-// Startup
 // ---------------------------------------------------------------------------
 
-/// `proxy start`: bind 127.0.0.1:port, launch the resolver + eviction tasks.
 pub async fn start(port: u16, ttl: Duration) -> KestrelResult<()> {
     let cfg = Config::load();
     let db = telemetry_db_path();
     {
-        // Schema up-front so a broken db fails fast, not on first request.
         let conn = open_db(&db)?;
         init_schema(&conn)?;
     }
@@ -86,7 +64,6 @@ pub async fn start(port: u16, ttl: Duration) -> KestrelResult<()> {
         db,
     };
 
-    // Background resolver: rebuild the model→target map.
     {
         let state = state.clone();
         tokio::spawn(async move {
@@ -99,7 +76,6 @@ pub async fn start(port: u16, ttl: Duration) -> KestrelResult<()> {
             }
         });
     }
-    // Background evictor: idle-TTL eviction for wakeable targets.
     {
         let state = state.clone();
         tokio::spawn(async move {
@@ -118,7 +94,7 @@ pub async fn start(port: u16, ttl: Duration) -> KestrelResult<()> {
         .route("/health", get(|| async { "ok" }))
         .with_state(state);
 
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port)); // loopback only
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| crate::error::KestrelError::Runtime(format!("bind {addr}: {e}")))?;
@@ -179,11 +155,8 @@ fn record_telemetry(db: &PathBuf, model: &str, provider: &str, latency_ms: u64, 
 }
 
 // ---------------------------------------------------------------------------
-// Route resolution
 // ---------------------------------------------------------------------------
 
-/// Scan all providers and build model_id → Target. Ollama instances are the
-/// wakeable ones; every OpenAI-dialect provider serves /v1/chat/completions.
 async fn build_routes(cfg: &Config) -> HashMap<String, Target> {
     let mut routes = HashMap::new();
     for adapter in crate::providers::registry(cfg) {
@@ -228,8 +201,6 @@ async fn build_routes(cfg: &Config) -> HashMap<String, Target> {
     routes
 }
 
-/// Auto-wake + resolve: ollama targets missing from the live roster are warmed
-/// before forwarding; the fresh target is patched into the route cache.
 async fn ensure_warm(state: &ProxyState, model: &str) -> Option<Target> {
     let lower = model.to_lowercase();
     let target = {
@@ -239,10 +210,9 @@ async fn ensure_warm(state: &ProxyState, model: &str) -> Option<Target> {
     if let Some(t) = target {
         return Some(t);
     }
-    // Miss → try warming (ollama only), then re-resolve once.
     let base = crate::ops::lifecycle::ollama_base(&state.cfg);
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120)) // model load can be slow
+        .timeout(Duration::from_secs(120))
         .build()
         .ok()?;
     let resp = client
@@ -262,7 +232,6 @@ async fn ensure_warm(state: &ProxyState, model: &str) -> Option<Target> {
     target
 }
 
-/// Evict wakeable (ollama) targets idle longer than `ttl`.
 async fn evict_idle(state: &ProxyState, ttl: Duration) {
     let now = Instant::now();
     let to_evict: Vec<String> = {
@@ -301,7 +270,6 @@ async fn evict_idle(state: &ProxyState, ttl: Duration) {
 }
 
 // ---------------------------------------------------------------------------
-// Handlers
 // ---------------------------------------------------------------------------
 
 async fn list_models(State(state): State<ProxyState>) -> Json<serde_json::Value> {
@@ -410,8 +378,7 @@ async fn forward_openai(state: ProxyState, raw: axum::body::Bytes) -> impl IntoR
     (StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY), payload)
 }
 
-/// Anthropic dialect: route only to providers that natively expose
-/// `/v1/messages` (llama.cpp, vLLM, SGLang — SPEC §5).
+/// `/v1/messages` (llama.cpp, vLLM, SGLang.
 async fn forward_anthropic(state: ProxyState, raw: axum::body::Bytes) -> impl IntoResponse {
     let started = Instant::now();
     let Ok(body) = serde_json::from_slice::<serde_json::Value>(&raw) else {

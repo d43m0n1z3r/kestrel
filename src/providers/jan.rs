@@ -1,10 +1,4 @@
-//! Jan (`~/jan/models`) — adapter implementing `ProviderAdapter`.
-//!
-//! Disk scan of the Jan app model directory (`~/jan/models`, i.e.
-//! `%USERPROFILE%\jan\models` on Windows). Layout is
-//! `jan/models/<publisher>/<model>/...` — we walk recursively and parse any
-//! `*.gguf` / `*.safetensors` / other known weights file header-only.
-//! No HTTP unless a host is explicitly configured in `[providers.jan] host`.
+//! Jan adapter: local OpenAI-dialect server probe + ~/jan/models disk scan.
 
 use crate::config::Config;
 use crate::error::KestrelResult;
@@ -20,7 +14,6 @@ const MAX_FILES: usize = 2000;
 
 #[derive(Debug, Clone)]
 pub struct JanAdapter {
-    /// Optional OpenAI-compatible endpoint (`[providers.jan] host`).
     host: Option<String>,
 }
 
@@ -36,7 +29,6 @@ impl JanAdapter {
     }
 }
 
-/// Jan model root: `~/jan/models` (HOME covers `%USERPROFILE%` equivalents).
 pub fn jan_models_root() -> Option<PathBuf> {
     let home = std::env::var("HOME")
         .ok()
@@ -79,7 +71,6 @@ impl ProviderAdapter for JanAdapter {
             }
         }
 
-        // No HTTP unless a host was configured.
         let Some(host) = self.host.clone() else {
             if !root_exists && assets.is_empty() {
                 return Ok(ProviderScan::default());
@@ -95,13 +86,11 @@ impl ProviderAdapter for JanAdapter {
             });
         };
 
-        // Configured live endpoint (Jan local server).
         let base = host.trim_end_matches('/').to_string();
         let http = http_client()?;
         let resp = match http.get(format!("{base}/v1/models")).send().await {
             Ok(r) => r,
             Err(_) => {
-                // Server configured but down — disk assets still reported.
                 let status = if root_exists { ProviderStatus::Degraded } else { ProviderStatus::Unreachable };
                 let mut p = disk_provider(status);
                 p.port = port_of(&base);
@@ -166,17 +155,16 @@ mod tests {
     use super::*;
     use crate::model::{IntegrityStatus, ModelFormat};
 
-    /// Build a tiny valid GGUF (v3, zero tensors, one `general.architecture` KV).
     fn tiny_gguf(arch: &str) -> Vec<u8> {
         let mut v = Vec::new();
         v.extend_from_slice(b"GGUF");
         v.extend_from_slice(&3u32.to_le_bytes());
-        v.extend_from_slice(&0u64.to_le_bytes()); // tensor count
-        v.extend_from_slice(&1u64.to_le_bytes()); // kv count
+        v.extend_from_slice(&0u64.to_le_bytes());
+        v.extend_from_slice(&1u64.to_le_bytes());
         let key = "general.architecture";
         v.extend_from_slice(&(key.len() as u64).to_le_bytes());
         v.extend_from_slice(key.as_bytes());
-        v.extend_from_slice(&8u32.to_le_bytes()); // value type: Str
+        v.extend_from_slice(&8u32.to_le_bytes());
         v.extend_from_slice(&(arch.len() as u64).to_le_bytes());
         v.extend_from_slice(arch.as_bytes());
         v
@@ -190,7 +178,6 @@ mod tests {
         std::fs::write(model_dir.join("tiny-q4_k_m.gguf"), tiny_gguf("llama")).unwrap();
         // A garbage weights file must not crash the scan.
         std::fs::write(model_dir.join("broken.safetensors"), [0xFFu8; 32]).unwrap();
-        // Non-model files are skipped.
         std::fs::write(model_dir.join("README.md"), "readme").unwrap();
 
         let mut assets = Vec::new();

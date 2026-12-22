@@ -1,23 +1,4 @@
-//! TUI event loop — `SPEC.md` §6.B. Panic-safe terminal restore guard.
-//!
-//! Architecture (lag-free by construction):
-//! - **Data refresher task** scans providers + hardware in the background and
-//!   publishes `Snapshot`s over a channel — the render path *never* awaits a
-//!   scan, so keys are drawn immediately against the last known state.
-//!   Hardware rides the fast tick; provider/API probes ride a slower cadence
-//!   — and any `refresh.notified()` signal (`r`, or a finished action)
-//!   short-circuits the wait and forces an immediate **full** refresh.
-//! - **Dedicated input thread** polls crossterm every 30 ms and forwards
-//!   keycodes — input latency is ~1 frame, not one data tick.
-//! - **Render heartbeat** (250 ms) keeps TTL countdowns and flash messages
-//!   fresh between data refreshes.
-//!
-//! Keymap: `j/k` move · `/` filter (models/inventory/hub) · `s` sort ·
-//! `l`/`u` load·unload · `D` delete · `P` pull · `E` free-all · `p` ping ·
-//! `c` copy · `r` refresh · `m` focus models · `1-6` tabs · `Tab` focus ·
-//! `q` quit. On [4] Servers: `S` start · `x` stop · `R` restart. On [6] Hub:
-//! `→/←` tags⇄list · `⏎` fetch tags · `[`/`]` tag. Mouse: left click
-//! selects rows/tabs, wheel scrolls the list under the cursor.
+//! TUI event loop Panic-safe terminal restore guard.
 
 pub mod format;
 pub mod render;
@@ -31,78 +12,49 @@ use render::Focus;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Hardware refresh cadence in ms — shared refresher ⇄ `H` key handler.
 pub static HW_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1000);
 
-/// One input event from the reader thread — keyboard OR mouse.
 #[derive(Debug, Clone, Copy)]
 pub enum InputEvent {
-    /// Full key event: backspace on some terminals arrives as Ctrl+H, so
     /// modifiers must survive to the handler.
     Key(ratatui::crossterm::event::KeyEvent),
-    /// (column, row, kind) for the events kestrel acts on: left click and wheel.
     Mouse(u16, u16, MouseEventKind),
 }
 
-/// Mutable TUI session state — shared between the input handler and the
-/// spawned action tasks (flash messages) behind an `Arc<Mutex<…>>`.
 pub struct ViewState {
     pub focus: Focus,
-    /// Zone-3 tab index, 0..`render::TAB_TITLES.len()`.
     pub tab: usize,
-    /// `/` filter mode: keystrokes edit `filter` instead of dispatching verbs.
     pub filtering: bool,
     pub filter: String,
-    /// Selected row index into the *displayed* (sorted + filtered) active list.
     pub selected: usize,
-    /// Selected row index into the Inventory tab's filtered asset list.
     pub inv_selected: usize,
-    /// Sort key cycling with `s`.
     pub sort: render::SortKey,
-    /// Transient footer message: (text, is_error, shown-until).
     pub flash: Option<(String, bool, DateTime<Utc>)>,
-    /// Last unloaded target (ollama tag or llama.cpp path) — `l` prefers it so
-    /// "unload then re-load the same thing" is a single keypress.
     pub last_unloaded: Option<String>,
-    /// Modal confirmation awaiting y/n — set by `l`/`u`/`D`/`P`/`E`.
     pub confirm: Option<Confirm>,
-    /// Selected row in the [4] Servers table.
     pub srv_selected: usize,
     /// Pending sudo password entry (typed by the user, masked, never logged).
     pub password: Option<PasswordCtx>,
-    /// Hub tab ([6]): fetched catalog + selection + tag state.
     pub hub_models: Option<crate::ops::hub::HubCatalog>,
     pub hub_selected: usize,
     pub hub_loading: bool,
     pub hub_page: Option<(String, crate::ops::hub::ModelPage)>,
     pub hub_tag_selected: usize,
-    /// Which half of the Hub owns j/k: the model list or the tag list.
     pub hub_side: HubSide,
-    /// Hub's own search box (`\`): applied query + input-mode flag + buffer.
     pub hub_search: String,
     pub hub_searching: bool,
     pub hub_input: String,
-    /// First visible row of the Hub list (manual viewport: the wheel scrolls
-    /// the content and the highlight keeps its screen position; j/k move the
-    /// highlight and scroll only when it hits an edge).
     pub hub_window: usize,
-    /// Hub sub-mode: Browse (registry) vs For You (machine suggestions).
     pub hub_mode: HubMode,
-    /// Hub source: ollama registry vs huggingface.
     pub hub_source: crate::ops::hub::Source,
-    /// HF: fetched file tree for the selected repo (gguf weights).
     pub hf_files: Option<(String, Vec<crate::ops::hub::TagInfo>)>,
-    /// Saved machine evaluation ("For You") — computed once, kept for
-    /// navigation, re-runnable.
     pub hub_suggest: Option<crate::ops::hub::SuggestReport>,
-    /// Current hardware refresh cadence (ms) — `H` cycles + saves.
     pub hw_ms: u64,
     pub hub_suggest_loading: bool,
     pub sug_selected: usize,
     pub sug_window: usize,
 }
 
-/// Hub sub-modes: browse the registry, or ranked suggestions for this machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HubMode {
     #[default]
@@ -110,7 +62,6 @@ pub enum HubMode {
     Suggest,
 }
 
-/// Hub internal focus: ← list, → tags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HubSide {
     #[default]
@@ -118,7 +69,6 @@ pub enum HubSide {
     Tags,
 }
 
-/// A sudo prompt: what to run once the password is submitted.
 #[derive(Debug, Clone)]
 pub struct PasswordCtx {
     pub prompt: String,
@@ -129,7 +79,6 @@ pub struct PasswordCtx {
 }
 
 impl ViewState {
-    /// Arm a modal: stash the action until the user answers y/n.
     pub fn ask(&mut self, action: Action, text: String, danger: bool) {
         self.confirm = Some(Confirm { action, text, danger });
     }
@@ -181,52 +130,36 @@ impl ViewState {
 
 type Shared<T> = Arc<Mutex<T>>;
 
-/// What one keypress asks the loop to do.
 #[derive(Debug, Clone)]
 pub enum Action {
     None,
     Quit,
     Refresh,
-    /// Load an ollama tag or a llama.cpp GGUF path (by selection).
     Load(String),
-    /// Unload an ollama tag or terminate a llama.cpp server (by selection).
     Unload(String),
-    /// Free-all VRAM.
     Free,
-    /// Delete an inventory target (ollama tag or GGUF path) — already confirmed.
     Delete(String),
-    /// Pull/update an ollama tag (background, flash progress).
     Pull(String),
-    /// systemd service action on a provider unit (verb: start/stop/restart).
     Service { provider: String, verb: String },
-    /// Same, with the user-typed sudo password.
     ServiceSudo {
         provider: String,
         verb: String,
         password: String,
     },
-    /// Hub: (re)search the directory with the current filter.
     HubSearch,
-    /// Hub: fetch tag variants for one model name.
     HubTags(String),
-    /// Hub: pull a remote model (`name` or `name:tag`) via the ollama API.
     HubPull(String),
-    /// Hub: (re)run the machine-based suggestion evaluation.
     HubSuggest,
 }
 
-/// A modal confirmation: the action to run on `y` and what to tell the user.
 #[derive(Debug, Clone)]
 pub struct Confirm {
     pub action: Action,
     pub text: String,
-    /// True for irreversible ops (delete) — red styling + stronger warning.
     pub danger: bool,
 }
 
-/// Run the interactive TUI until the user quits (`q` / Ctrl+C).
 pub async fn run(interval: Duration) -> KestrelResult<()> {
-    // Hardware refresh cadence (250/500/1000/2000 ms, `H` cycles + saves).
     let prefs = crate::config::TuiPrefs::load();
     HW_MS.store(prefs.hw_interval_ms, std::sync::atomic::Ordering::Relaxed);
     let no_color = std::env::var_os("NO_COLOR").is_some();
@@ -246,7 +179,6 @@ pub async fn run(interval: Duration) -> KestrelResult<()> {
     let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel::<InputEvent>();
     let refresh = Arc::new(tokio::sync::Notify::new());
 
-    // ── Input thread: 30 ms crossterm poll → instant keystrokes ──────────
     {
         let tx = input_tx.clone();
         std::thread::spawn(move || loop {
@@ -255,7 +187,7 @@ pub async fn run(interval: Duration) -> KestrelResult<()> {
                 match ratatui::crossterm::event::read() {
                     Ok(ratatui::crossterm::event::Event::Key(k)) => {
                         if k.kind == KeyEventKind::Press && tx.send(InputEvent::Key(k)).is_err() {
-                            break; // receiver dropped → TUI exiting
+                            break;
                         }
                     }
                     Ok(ratatui::crossterm::event::Event::Mouse(m)) => match m.kind {
@@ -269,7 +201,7 @@ pub async fn run(interval: Duration) -> KestrelResult<()> {
                                 break;
                             }
                         }
-                        _ => {} // drags/moves/right-click: ignored
+                        _ => {}
                     },
                     _ => {}
                 }
@@ -278,21 +210,18 @@ pub async fn run(interval: Duration) -> KestrelResult<()> {
     }
 
     // ── Refresher task: background scans; render path never blocks ───────
-    // Hardware rides the fast tick; provider/API probes ride a slower cadence
-    // (SPEC §6.B polling discipline). `refresh.notified()` (`r`, or a finished
-    // action) short-circuits the wait and forces an immediate FULL refresh —
-    // this is why `r` and post-load/unload updates feel instant.
+    // (provider probes ride a slower cadence than the hardware tick —
+    // polling discipline). `refresh.notified()` (`r`, or a finished
     {
         let data_tx = data_tx.clone();
         let refresh = refresh.clone();
         let provider_cadence = interval.mul_f64(3.0).max(Duration::from_millis(1500));
         tokio::spawn(async move {
             let mut last: Snapshot = Snapshot::empty(Default::default());
-            let mut forced = true; // first iteration scans everything
+            let mut forced = true;
             let mut last_provider_scan = Instant::now() - provider_cadence;
             let mut last_hw_scan = Instant::now();
             loop {
-                // Hardware rides its own configurable cadence (`H` cycles it).
                 let hw_due = forced || last_hw_scan.elapsed().as_millis() as u64
                     >= HW_MS.load(std::sync::atomic::Ordering::Relaxed);
                 if hw_due {
@@ -313,7 +242,6 @@ pub async fn run(interval: Duration) -> KestrelResult<()> {
                     last_hw_scan = Instant::now();
                 }
 
-                // Providers — on cadence OR when forced.
                 if forced || last_provider_scan.elapsed() >= provider_cadence {
                     let (providers_out, models, loaded, warnings) = scan_providers().await;
                     let mut m = last.clone();
@@ -331,10 +259,6 @@ pub async fn run(interval: Duration) -> KestrelResult<()> {
                     last_provider_scan = Instant::now();
                 }
 
-                // Wait for the next trigger; a notification short-circuits the
-                // sleep and forces a full scan next iteration.
-                // Tick no slower than the hardware cadence so `H`=250ms is
-                // actually honored.
                 let tick = interval
                     .min(Duration::from_millis(HW_MS.load(std::sync::atomic::Ordering::Relaxed)))
                     .max(Duration::from_millis(100));
@@ -349,7 +273,6 @@ pub async fn run(interval: Duration) -> KestrelResult<()> {
     drop(input_tx);
 
     let mut terminal = ratatui::init();
-    // Mouse reporting: click-to-select, wheel-to-scroll (restored on exit).
     use ratatui::crossterm::execute;
     let _ = execute!(
         std::io::stdout(),
@@ -382,7 +305,6 @@ async fn event_loop(
     data_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Snapshot>,
     refresh: Arc<tokio::sync::Notify>,
 ) -> KestrelResult<()> {
-    // 250 ms heartbeat: TTL countdown + flash expiry redraw between scans.
     let mut heartbeat = tokio::time::interval(Duration::from_millis(250));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -478,8 +400,6 @@ async fn event_loop(
                                     return;
                                 }
                             };
-                            // Progress lands in the flash line; the final
-                            // message replaces it.
                             let reporter_view = view.clone();
                             let tag_for_progress = tag.clone();
                             let report = move |line: String| {
@@ -505,7 +425,6 @@ async fn event_loop(
                         let refresh = refresh.clone();
                         tokio::task::spawn_blocking(move || {
                             if provider == "llama_cpp" {
-                                // Unprivileged: SIGTERM the spawned servers.
                                 match crate::ops::service::stop_llama_cpp_servers() {
                                     Ok(n) => view.lock().unwrap().flash_ok(format!(
                                         "stopped {n} llama.cpp server(s)"
@@ -523,8 +442,6 @@ async fn event_loop(
                                 ));
                                 return;
                             };
-                            // Try unprivileged first; on failure ask for a
-                            // sudo password (modal) and retry there.
                             match crate::ops::service::perform(unit, &verb, None) {
                                 Ok(msg) => view.lock().unwrap().flash_ok(msg),
                                 Err(_) => {
@@ -584,8 +501,6 @@ async fn event_loop(
                                             .map(|e| e.name.clone())
                                     };
                                     view.lock().unwrap().hub_loading = false;
-                                    // Prime the details for the first entry so
-                                    // → /tags work right after a source switch.
                                     if let Some(name) = first {
                                         let view2 = view.clone();
                                         let _ = tokio::spawn(async move {
@@ -705,8 +620,6 @@ async fn event_loop(
                             .map(|s| s.host.clone())
                             .unwrap_or_default();
                         tokio::spawn(async move {
-                            // Both sources participate: merge the ollama and
-                            // HF catalogs (cached — instant if already fetched).
                             let mut entries: Vec<crate::ops::hub::HubEntry> = Vec::new();
                             if let Ok(cat) = crate::ops::hub::search_cached(
                                 "",
@@ -773,7 +686,7 @@ async fn event_loop(
             Some(snap) = data_rx.recv() => {
                 *data.lock().unwrap() = Some(snap);
             }
-            _ = heartbeat.tick() => {} // redraw for TTL/flash freshness
+            _ = heartbeat.tick() => {}
             _ = tokio::signal::ctrl_c() => return Ok(()),
         }
         draw_frame(terminal, view, data, theme)?;
@@ -797,10 +710,8 @@ fn draw_frame(
 }
 
 // ---------------------------------------------------------------------------
-// Key dispatch
 // ---------------------------------------------------------------------------
 
-/// Key dispatch. Pure/sync — async side effects come back as `Action`s.
 fn handle_key(
     view: &Shared<ViewState>,
     data: &Shared<Option<Snapshot>>,
@@ -810,12 +721,6 @@ fn handle_key(
     use KeyCode as K;
 
     let mut view = view_arc_lock(view);
-    // Modifier chords have no bindings — three special cases:
-    // - Ctrl+C quits.
-    // - Terminals that send Backspace as 0x08 make crossterm parse it as
-    //   `Char('h')` + CONTROL (crossterm has no 0x08→Backspace mapping) —
-    //   map Ctrl+H back to Backspace (its historical byte value).
-    // - Real Backspace with stray chords (Alt+Backspace) still deletes.
     let code = if key
         .modifiers
         .intersects(Mods::CONTROL | Mods::ALT | Mods::SUPER)
@@ -829,7 +734,6 @@ fn handle_key(
     } else {
         key.code
     };
-    // Password prompt swallows everything but typing/backspace/submit/cancel.
     if view.password.is_some() {
         return match code {
             K::Char(c) => {
@@ -858,7 +762,6 @@ fn handle_key(
             _ => Action::None,
         };
     }
-    // Hub's own search box (`\`): swallows keys like the other modals.
     if view.hub_searching {
         return match code {
             K::Enter => {
@@ -877,8 +780,6 @@ fn handle_key(
                 view.hub_input = view.hub_search.clone();
                 Action::None
             }
-            // Some terminals send Backspace as the Delete sequence (CSI 3~);
-            // in a single-line append-only input they are interchangeable.
             K::Backspace | K::Delete => {
                 view.hub_input.pop();
                 Action::None
@@ -890,8 +791,6 @@ fn handle_key(
             _ => Action::None,
         };
     }
-    // A pending confirmation swallows every key except its answers — even
-    // `q` (an accidental quit behind a modal would lose the TUI) and `/`.
     if view.confirm.is_some() {
         return match code {
             K::Char('y') | K::Enter => match view.confirm.take() {
@@ -925,7 +824,6 @@ fn handle_key(
 
     let snap = data.lock().unwrap();
     let snap = snap.as_ref();
-    // Two displayed lists; which owns j/k + `l`/`u` depends on focus/tab.
     let list: Vec<crate::model::LoadedInstance> = match snap {
         Some(s) => render::display_list(s, &view),
         None => Vec::new(),
@@ -934,8 +832,6 @@ fn handle_key(
         Some(s) => render::display_inventory(s, &view),
         None => Vec::new(),
     };
-    // Inventory AND Storage & Dupes share the asset selection (observed bug:
-    // on the storage tab, j/k/arrows moved the hidden models selection
     // instead, so the highlighted row never moved).
     let inventory_focus = view.focus == Focus::Tabs && view.tab <= 1;
     let servers_focus = view.focus == Focus::Tabs && view.tab == 3;
@@ -952,7 +848,6 @@ fn handle_key(
                 let n = snap.map(|s| s.providers.len()).unwrap_or(0);
                 view.srv_selected = view.srv_selected.min(n.saturating_sub(1));
             } else if hub_focus && view.hub_mode == HubMode::Suggest {
-                // For-You list: move the selection with edge-scrolling.
                 let vis = hub_visible_rows().max(1);
                 let len = view
                     .hub_suggest
@@ -1014,7 +909,6 @@ fn handle_key(
             }
             Action::None
         }
-        // Hub: → focuses the tag/file list, ← returns to the model list.
         K::Right if hub_focus => {
             let has_details = match view.hub_source {
                 crate::ops::hub::Source::Ollama => view.hub_page.is_some(),
@@ -1079,8 +973,6 @@ fn handle_key(
             view.hub_side = HubSide::List;
             Action::HubTags(name)
         }
-        // `/` filters only where a filterable list exists — Hub has its own
-        // `\` search box instead.
         K::Char('/') => {
             let filterable = matches!(view.focus, Focus::Models) || inventory_focus;
             if filterable {
@@ -1097,12 +989,10 @@ fn handle_key(
             view.hub_input = view.hub_search.clone();
             Action::None
         }
-        // Hub sub-modes: b browse · f for-you (suggestions) · e re-evaluate.
         K::Char('b') if hub_focus => {
             view.hub_mode = HubMode::Browse;
             Action::None
         }
-        // Hub source: o ollama registry · h huggingface (fetch on switch).
         K::Char('o') if hub_focus => {
             view.hub_source = crate::ops::hub::Source::Ollama;
             view.hub_selected = 0;
@@ -1154,7 +1044,6 @@ fn handle_key(
         K::Char(c @ '1'..='6') => {
             view.tab = (c as u8 - b'1') as usize;
             view.focus = Focus::Tabs;
-            // Entering the Hub tab triggers the catalog fetch (cached).
             if view.tab == 5 && view.hub_models.is_none() && !view.hub_loading {
                 view.hub_loading = true;
                 view.hub_window = 0;
@@ -1173,19 +1062,13 @@ fn handle_key(
         K::Char('c') => {
             if let Some(inst) = list.get(view.selected) {
                 let id = ollama_tag(inst).unwrap_or_else(|| inst.instance_id.clone());
-                // OSC 52: clipboard write without any external dependency.
                 print!("\x1b]52;c;{}\x07", widgets::osc52_copy(&id));
                 let _ = std::io::Write::flush(&mut std::io::stdout());
                 view.flash_ok(format!("copied `{id}` to clipboard"));
             }
             Action::None
         }
-        // `l`/`u` operate on the Active selection OR the Inventory selection —
-        // unloaded models are only reachable through Inventory (tab 1).
         K::Char('l') => {
-            // Active selection first; if that row is gone (just unloaded) or
-            // the list is empty, fall back to the Inventory selection so `l`
-            // directly re-loads what was just unloaded.
             let target = if inventory_focus {
                 inventory.get(view.inv_selected).and_then(|a| {
                     ollama_tag_of_asset(a).or_else(|| llama_path_of_asset(a))
@@ -1269,8 +1152,6 @@ fn handle_key(
             );
             Action::None
         }
-        // [4] Servers management: S start · x stop · R restart. Capital `S`
-        // avoids colliding with the global `s` (sort).
         K::Char('S') | K::Char('x') | K::Char('R') if servers_focus => {
             let Some(provider) = snap.and_then(|s| s.providers.get(view.srv_selected)) else {
                 view.flash_err("service: no provider row selected");
@@ -1312,7 +1193,6 @@ fn handle_key(
                 }
             }
         }
-        // `D` delete — modal confirmation (irreversible).
         K::Char('D') => {
             let Some(target) = inventory_focus
                 .then(|| inventory.get(view.inv_selected))
@@ -1322,7 +1202,6 @@ fn handle_key(
                 view.flash_err("delete: select a model on the Inventory tab first");
                 return Action::None;
             };
-            // Never delete weights a running instance holds.
             if list.iter().any(|i| i.instance_id == format!("path:{target}")) {
                 view.flash_err("delete: this model is loaded — unload it first");
                 return Action::None;
@@ -1334,7 +1213,6 @@ fn handle_key(
             );
             Action::None
         }
-        // `P` pull/update — ollama tags only (GGUF files are already on disk).
         K::Char('P') if hub_focus && view.hub_mode == HubMode::Suggest => {
             let target = view
                 .hub_suggest
@@ -1357,7 +1235,6 @@ fn handle_key(
                 view.flash_err("hub: nothing selected");
                 return Action::None;
             };
-            // HF pulls use `hf.co/<repo>:<file>` (ollama's direct-GGUF form).
             let target = if view.hub_source == crate::ops::hub::Source::HuggingFace {
                 match &view.hf_files {
                     Some((n, files)) if n == &name => {
@@ -1438,8 +1315,6 @@ fn view_arc_lock(view: &Shared<ViewState>) -> std::sync::MutexGuard<'_, ViewStat
 }
 
 /// Key-event diagnostics: `KESTREL_KEY_DEBUG=1 kestrel top` appends every
-/// key event to `<state dir>/keys.log` — used to identify terminal-specific
-/// encodings (e.g. a Backspace that arrives as a Delete/CSI sequence).
 fn log_key_event(key: &ratatui::crossterm::event::KeyEvent) {
     if std::env::var_os("KESTREL_KEY_DEBUG").is_none() {
         return;
@@ -1450,16 +1325,12 @@ fn log_key_event(key: &ratatui::crossterm::event::KeyEvent) {
     );
 }
 
-/// Name of the currently selected Hub entry (None when the list is empty).
 fn hub_selected_name(view: &ViewState) -> Option<String> {
     render::display_hub(view)
         .get(view.hub_selected)
         .map(|e| e.name.clone())
 }
 
-/// After a hub-list selection change: fetch the model's tags unless they're
-/// already loaded for it — so a click (or j/k) populates the details pane
-/// without an extra ⏎.
 fn hub_maybe_fetch_tags(view: &ViewState) -> Option<Action> {
     let name = hub_selected_name(view)?;
     let need_fetch = match view.hub_source {
@@ -1477,7 +1348,6 @@ fn hub_maybe_fetch_tags(view: &ViewState) -> Option<Action> {
     need_fetch.then(|| Action::HubTags(name))
 }
 
-/// Visible row count of the Hub list (1 short on the first frame).
 fn hub_visible_rows() -> usize {
     render::geometry()
         .hub
@@ -1486,8 +1356,6 @@ fn hub_visible_rows() -> usize {
         .unwrap_or(10)
 }
 
-/// j/k on the Hub list: move the highlight; scroll the window only when the
-/// highlight would leave it.
 fn hub_move_selection(view: &mut ViewState, delta: i64) {
     let len = render::display_hub(view).len();
     if len == 0 {
@@ -1505,8 +1373,6 @@ fn hub_move_selection(view: &mut ViewState, delta: i64) {
     view.hub_selected = new;
 }
 
-/// Wheel on the For-You list: scroll the content, highlight holds its
-/// screen position (same semantics as the browse list).
 fn sug_scroll(view: &mut ViewState, delta: i64) {
     let len = view
         .hub_suggest
@@ -1527,10 +1393,6 @@ fn sug_scroll(view: &mut ViewState, delta: i64) {
     }
 }
 
-/// Wheel on the Hub list: scroll the CONTENT; the highlight keeps its screen
-/// position (like a web page with a sticky cursor) — it only moves when it
-/// would fall out of view. This kills the old asymmetry where scrolling up
-/// left the indicator pinned at the bottom edge.
 fn hub_scroll(view: &mut ViewState, delta: i64) {
     let len = render::display_hub(view).len();
     if len == 0 {
@@ -1540,7 +1402,6 @@ fn hub_scroll(view: &mut ViewState, delta: i64) {
     let max_window = len.saturating_sub(vis);
     let new_window = (view.hub_window as i64 + delta).clamp(0, max_window as i64) as usize;
     view.hub_window = new_window;
-    // Drag the highlight only if it fell out of the visible window.
     if view.hub_selected < view.hub_window {
         view.hub_selected = view.hub_window;
     }
@@ -1549,8 +1410,6 @@ fn hub_scroll(view: &mut ViewState, delta: i64) {
     }
 }
 
-/// Mouse handling: left click selects (row/tab), wheel scrolls the list under
-/// the cursor. Modals are keyboard-only — the mouse is swallowed there.
 fn handle_mouse(
     view: &Shared<ViewState>,
     data: &Shared<Option<Snapshot>>,
@@ -1559,8 +1418,6 @@ fn handle_mouse(
     kind: MouseEventKind,
 ) -> Action {
     if let MouseEventKind::Down(MouseButton::Left) = kind {
-        // Hub title controls ([b]/[f]/e/[o]/[h]) map to their key
-        // equivalents — checked before any lock is taken.
         let geo = render::geometry();
         if y == geo.hub_title_y {
             for (x0, x1, c) in &geo.hub_title {
@@ -1579,10 +1436,8 @@ fn handle_mouse(
     }
     let mut view = view_arc_lock(view);
     if view.confirm.is_some() || view.password.is_some() {
-        return Action::None; // modals are keyboard-only
+        return Action::None;
     }
-    // A click dismisses the / filter or the hub search box, then the click
-    // itself is processed normally (select the row you clicked, etc.).
     if matches!(kind, MouseEventKind::Down(MouseButton::Left))
         && (view.filtering || view.hub_searching)
     {
@@ -1597,7 +1452,6 @@ fn handle_mouse(
         _ => 0,
     };
 
-    // Tab titles: click switches tabs (top border row of the tabs zone).
     if !scroll && y == geo.tabs_y {
         for (i, (x0, x1)) in geo.tabs.iter().enumerate() {
             if x >= *x0 && x <= *x1 {
@@ -1628,7 +1482,6 @@ fn handle_mouse(
         new.clamp(0, max.saturating_sub(1) as i64) as usize
     };
 
-    // Hub tag lines live in the details pane (right column).
     if view.focus == Focus::Tabs && view.tab == 5 {
         if let Some((tx, ty, count)) = geo.hub_tags {
             if x >= tx && y >= ty && (y - ty) < count {
@@ -1654,7 +1507,6 @@ fn handle_mouse(
                 }
                 if let Some(idx) = clicked_row(r) {
                     if view.hub_mode == HubMode::Suggest {
-                        // For-You: clicks move the suggestion selection.
                         if idx < view
                             .hub_suggest
                             .as_ref()
@@ -1666,8 +1518,6 @@ fn handle_mouse(
                         }
                         return Action::None;
                     }
-                    // geometry offset == hub_window: clicked_row already
-                    // yields the absolute entry index.
                     if idx < render::display_hub(&view).len() {
                         view.hub_selected = idx;
                         view.hub_side = HubSide::List;
@@ -1754,7 +1604,6 @@ fn handle_mouse(
     Action::None
 }
 
-/// Clamp whichever selection the current focus owns.
 fn clamp_selection(
     view: &mut ViewState,
     list_len: usize,
@@ -1774,7 +1623,6 @@ fn clamp_selection(
     }
 }
 
-/// Ollama tag from an instance id (`ollama:qwen2.5:0.5b#<hash>` → the tag).
 fn ollama_tag(inst: &crate::model::LoadedInstance) -> Option<String> {
     let rest = inst.instance_id.strip_prefix("ollama:")?;
     Some(match rest.split_once('#') {
@@ -1783,8 +1631,6 @@ fn ollama_tag(inst: &crate::model::LoadedInstance) -> Option<String> {
     })
 }
 
-/// Ollama tag for a disk asset (from its provider refs) — used by the
-/// Inventory tab, which is how unloaded models become loadable.
 fn ollama_tag_of_asset(asset: &crate::model::ModelAsset) -> Option<String> {
     asset
         .provider_refs
@@ -1793,13 +1639,10 @@ fn ollama_tag_of_asset(asset: &crate::model::ModelAsset) -> Option<String> {
         .map(|r| r.local_ref.clone())
 }
 
-/// What `D` should delete for the selected asset: its ollama tag (first
-/// ollama ref) or its GGUF path on disk.
 fn delete_target_of(asset: &crate::model::ModelAsset) -> Option<String> {
     ollama_tag_of_asset(asset).or_else(|| llama_path_of_asset(asset))
 }
 
-/// llama.cpp GGUF path from an asset's provider refs or its own paths.
 fn llama_path_of_asset(asset: &crate::model::ModelAsset) -> Option<String> {    if let Some(r) = asset
         .provider_refs
         .iter()
@@ -1814,7 +1657,6 @@ fn llama_path_of_asset(asset: &crate::model::ModelAsset) -> Option<String> {    
         .map(|p| p.to_string_lossy().into_owned())
 }
 
-/// Provider-side scan only (used by the slow refresher cadence).
 async fn scan_providers() -> (
     Vec<crate::model::Provider>,
     Vec<crate::model::ModelAsset>,

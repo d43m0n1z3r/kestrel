@@ -1,6 +1,4 @@
-//! Custom TUI widgets — `SPEC.md` §6.B (segmented capacity bars, throughput
-//! sparklines, semantic status pills). Rendered straight through the ratatui
-//! `Buffer` API: no `Layout`, no panics on degenerate input.
+//! Custom TUI widgets (segmented capacity bars, throughput
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -8,21 +6,14 @@ use ratatui::style::{Color, Style};
 use ratatui::widgets::Widget;
 
 // ---------------------------------------------------------------------------
-// SegmentedBar
 // ---------------------------------------------------------------------------
 
-/// Horizontal capacity bar: `██████████░░░░░░░░░░▒▒`.
-///
-/// Filled `█` covers `used/total`, optional `▒` slice marks unattributed
-/// memory (zombie processes per `SPEC.md` §6.C), remainder is `░`. When
-/// `total == 0` (or `used > total` from racy telemetry) the bar degrades
-/// gracefully instead of dividing by zero or overflowing.
+/// memory (zombie processes), remainder is `░`. When
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SegmentedBar {
     pub used: u64,
     pub total: u64,
     pub width: u16,
-    /// Bytes on the GPU that no `LoadedInstance` claims (`hw.unattributed_vram_bytes`).
     pub unattributed: u64,
 }
 
@@ -31,14 +22,11 @@ impl SegmentedBar {
         Self { used, total, width, unattributed: 0 }
     }
 
-    /// Builder for the `▒` unattributed slice.
     pub fn with_unattributed(mut self, unattributed: u64) -> Self {
         self.unattributed = unattributed;
         self
     }
 
-    /// Pure slice computation — unit-testable without a `Buffer`.
-    /// Returns `(filled, unattributed)` cell counts summing to `<= width`.
     fn slices(&self, width: u16) -> (u16, u16) {
         let w = width.min(self.width) as u64;
         if w == 0 {
@@ -48,7 +36,6 @@ impl SegmentedBar {
             return (0, 0);
         }
         let filled = (self.used.min(self.total).saturating_mul(w) / self.total).min(w);
-        // Unattributed slice takes whatever room is left after the used fill,
         // capped so the two never overflow the bar.
         let unattr = (self.unattributed.saturating_mul(w) / self.total)
             .min(w.saturating_sub(filled));
@@ -78,8 +65,6 @@ impl Widget for SegmentedBar {
 }
 
 impl SegmentedBar {
-    /// Render the bar as a plain string for use inside `Span`s
-    /// (`Line`/`Paragraph` composition) without needing a `Buffer`.
     pub fn render_to_string(&self) -> String {
         let (filled, unattr) = self.slices(self.width);
         let mut out = String::new();
@@ -97,10 +82,8 @@ impl SegmentedBar {
 }
 
 // ---------------------------------------------------------------------------
-// Sparkline2
 // ---------------------------------------------------------------------------
 
-/// Braille sparkline of a metric history (e.g. `gen_tps` samples), `▁▂▃▄▅▆▇█`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sparkline2 {
     pub data: Vec<f64>,
@@ -112,8 +95,6 @@ impl Sparkline2 {
         Self { data, color }
     }
 
-    /// Map samples to the 8-level block ramp. Pure — no clock, no panics:
-    /// empty input → empty string, flat input → all `█`.
     pub fn to_braille(&self) -> String {
         const LEVELS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
         if self.data.is_empty() {
@@ -129,7 +110,7 @@ impl Sparkline2 {
                     return LEVELS[0];
                 }
                 let level = if span <= f64::EPSILON {
-                    7 // flat series: peak level, monotonic mapping preserved
+                    7
                 } else {
                     (((v - min) / span) * 7.0).round().clamp(0.0, 7.0) as usize
                 };
@@ -155,10 +136,8 @@ impl Widget for Sparkline2 {
 }
 
 // ---------------------------------------------------------------------------
-// StatusPill
 // ---------------------------------------------------------------------------
 
-/// Semantic status pill rendered as `[ ● READY ]` in its palette color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatusPill<'a> {
     pub text: &'a str,
@@ -187,7 +166,6 @@ impl Widget for StatusPill<'_> {
 }
 
 // ---------------------------------------------------------------------------
-// Tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -212,7 +190,6 @@ mod tests {
 
     #[test]
     fn bar_with_unattributed_slice() {
-        // 50 used + 30 unattributed of 100 across 10 cells → 5 █ + 3 ▒ + 2 ░
         let bar = SegmentedBar::new(50, 100, 10).with_unattributed(30);
         let s = symbols(bar, 10);
         assert_eq!(s.iter().filter(|c| c.as_str() == "█").count(), 5);
@@ -222,10 +199,8 @@ mod tests {
 
     #[test]
     fn bar_degenerates_safely() {
-        // total == 0 → all empty, no division by zero
         let s = symbols(SegmentedBar::new(10, 0, 4), 4);
         assert!(s.iter().all(|c| c.as_str() == "░"));
-        // used > total (racy telemetry) → fully filled, no overflow
         let s = symbols(SegmentedBar::new(120, 100, 4), 4);
         assert!(s.iter().all(|c| c.as_str() == "█"));
         // zero width never panics
@@ -296,12 +271,10 @@ mod tests {
 }
 
 // ---------------------------------------------------------------------------
-// Clipboard (OSC 52) — terminal-native copy without external deps
 // ---------------------------------------------------------------------------
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-/// Minimal standard base64 (RFC 4648, padding) — enough for OSC 52 payloads.
 pub fn base64(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
@@ -327,8 +300,6 @@ pub fn base64(data: &[u8]) -> String {
     out
 }
 
-/// `copy <text>` via the OSC 52 escape sequence (works in tmux/kitty/alacritty
-/// with clipboard passthrough; silently ignored elsewhere).
 pub fn osc52_copy(text: &str) -> String {
     format!("\x1b]52;c;{}\x07", base64(text.as_bytes()))
 }

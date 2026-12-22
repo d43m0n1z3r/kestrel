@@ -1,13 +1,7 @@
-//! Provider service control — start/stop/restart via systemd units where a
-//! unit is known (ollama ships `ollama.service`), process termination for
-//! kestrel-spawned llama.cpp servers. System units need root: the TUI tries
-//! unprivileged first and falls back to a `sudo -S` run with a user-typed
-//! password (piped via stdin — it never appears in argv, logs, or flashes).
+//! systemd unit control for managed providers (sudo password piped via stdin, never logged).
 
 use crate::error::{KestrelError, KestrelResult};
 
-/// Known systemd units per provider id. `None` = no managed unit (the
-/// provider is spawned ad-hoc or foreign).
 pub fn unit_for(provider_id: &str) -> Option<&'static str> {
     match provider_id {
         "ollama" => Some("ollama"),
@@ -15,7 +9,6 @@ pub fn unit_for(provider_id: &str) -> Option<&'static str> {
     }
 }
 
-/// Run `systemctl {verb} {unit}`. With a password, `sudo -S` reads it from
 /// stdin — the value never touches argv or any log.
 pub fn perform(unit: &str, verb: &str, password: Option<&str>) -> KestrelResult<String> {
     let mut cmd = std::process::Command::new("systemctl");
@@ -24,7 +17,7 @@ pub fn perform(unit: &str, verb: &str, password: Option<&str>) -> KestrelResult<
         sudo_cmd
             .arg("-S")
             .arg("-p")
-            .arg("") // no prompt text — the TUI shows its own
+            .arg("")
             .arg("systemctl")
             .args(["--no-pager", verb, unit])
             .stdin(std::process::Stdio::piped())
@@ -67,7 +60,6 @@ fn run_and_describe(
     } else {
         let err = String::from_utf8_lossy(&out.stderr);
         let tail = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
-        // Never surface a password that may have leaked into stderr.
         let tail = match password {
             Some(pw) if !pw.is_empty() => tail.replace(pw, "••••••"),
             _ => tail.to_string(),
@@ -79,8 +71,6 @@ fn run_and_describe(
     }
 }
 
-/// Stop every kestrel-visible llama.cpp server (SIGTERM, same user — no
-/// sudo). Returns the number of terminated pids.
 pub fn stop_llama_cpp_servers() -> KestrelResult<usize> {
     let servers = crate::providers::discover::scan_processes()?
         .into_iter()
@@ -117,7 +107,6 @@ mod tests {
 
     #[test]
     fn error_redacts_password() {
-        // run_and_describe failure path redacts any password echoed to stderr.
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("leak.sh");
         std::fs::write(&script, "#!/bin/sh\necho bad-password-leak >&2\nexit 3\n").unwrap();

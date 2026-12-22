@@ -1,12 +1,4 @@
-//! Ollama adapter — `SPEC.md` §5.
-//!
-//! Live HTTP: `/api/version`, `/api/tags` (disk inventory + digests),
-//! `/api/ps` (loaded instances with VRAM/TTL/context).
-//! Disk (offline-first): manifest trees under `OLLAMA_MODELS` / `~/.ollama/models`
-//! / `/usr/share/ollama/.ollama/models` — manifests + blob sizes, no weights loaded.
-//!
-//! instance_id convention: `ollama:<name>#<digest-hex>` → reconcile tier-1
-//! matches `ModelAsset.content_hash` (digest with the `sha256:` prefix stripped).
+//! Ollama adapter
 
 use crate::config::Config;
 use crate::error::KestrelResult;
@@ -55,10 +47,8 @@ impl OllamaAdapter {
         &self,
         client: &reqwest::Client,
     ) -> (Option<Provider>, Vec<LoadedInstance>, Vec<ModelAsset>) {
-        // Version (optional — absence doesn't block the rest).
         let version = self.fetch_version(client).await;
 
-        // Server unreachable → Unreachable, no live instances, disk assets still returned.
         let tags = client.get(format!("{}/api/tags", self.host)).send().await;
         let tags = match tags {
             Ok(r) if r.status().is_success() => r,
@@ -72,13 +62,8 @@ impl OllamaAdapter {
 
         let mut assets = parse_tags_response(&tags.text().await.unwrap_or_default());
 
-        // /api/show per tag: ollama's own capability report (tools / vision /
-        // thinking), parameter count and native context — data the tags list
-        // doesn't carry. Best-effort with a short per-call timeout; failures
-        // leave the base asset untouched.
         enrich_with_show(client, &self.host, &mut assets).await;
 
-        // /api/ps → live instances
         let ps = client.get(format!("{}/api/ps", self.host)).send().await;
         let loaded = match ps {
             Ok(r) if r.status().is_success() => {
@@ -121,7 +106,6 @@ impl OllamaAdapter {
         }
     }
 
-    /// Offline disk scan: parse manifests under each root.
     fn scan_disk_manifests(&self) -> Vec<ModelAsset> {
         let mut out = Vec::new();
         for root in &self.disk_roots {
@@ -145,7 +129,7 @@ impl OllamaAdapter {
     }
 }
 
-/// Host resolution precedence: config host > `OLLAMA_HOST` > default (SPEC §5).
+/// Host resolution precedence: config host > `OLLAMA_HOST` > default.
 fn resolve_host(cfg: &Config) -> String {
     if let Some(h) = cfg.providers.get("ollama").and_then(|p| p.host.clone()) {
         if !h.is_empty() {
@@ -160,14 +144,12 @@ fn resolve_host(cfg: &Config) -> String {
     format!("http://127.0.0.1:{DEFAULT_PORT}")
 }
 
-/// Normalize: add scheme and default port when missing (`:11435` → `http://127.0.0.1:11435`).
 fn normalize_host(h: &str) -> String {
     let with_scheme = if h.starts_with("http://") || h.starts_with("https://") {
         h.to_string()
     } else {
         format!("http://{h}")
     };
-    // If there's still no explicit port, add the default.
     let after_scheme = with_scheme
         .trim_start_matches("http://")
         .trim_start_matches("https://");
@@ -187,7 +169,6 @@ fn home_join(rel: &str) -> Option<PathBuf> {
     std::env::var("HOME").ok().map(|h| Path::new(&h).join(rel))
 }
 
-/// `/api/tags` payload → disk assets with content_hash = digest hex.
 fn parse_tags_response(body: &str) -> Vec<ModelAsset> {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
         return Vec::new();
@@ -204,8 +185,6 @@ fn parse_tags_response(body: &str) -> Vec<ModelAsset> {
                         .map(|d| d.trim_start_matches("sha256:").to_string());
                     let size = m.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
                     let mut asset = build_asset(name, digest.as_deref(), size);
-                    // /api/tags carries details.quantization_level — richer than
-                    // filename sniffing (works for tags without a quant suffix).
                     if let Some(q) = m
                         .get("details")
                         .and_then(|d| d.get("quantization_level"))
@@ -215,7 +194,6 @@ fn parse_tags_response(body: &str) -> Vec<ModelAsset> {
                             asset.quantization = Some(q.to_string());
                         }
                     }
-                    // Family for a complete canonical id.
                     if let Some(f) = m
                         .get("details")
                         .and_then(|d| d.get("family"))
@@ -239,9 +217,6 @@ fn parse_tags_response(body: &str) -> Vec<ModelAsset> {
         .unwrap_or_default()
 }
 
-/// POST `/api/show` for each asset — fills capabilities, modalities, parameter
-/// count and native context from ollama's own model report. Sequential on
-/// purpose (local server, ~1 ms per call); any failure skips that asset.
 async fn enrich_with_show(client: &reqwest::Client, host: &str, assets: &mut [ModelAsset]) {
     for asset in assets.iter_mut() {
         let Some(name) = asset.provider_refs.first().map(|r| r.local_ref.clone()) else {
@@ -267,15 +242,9 @@ async fn enrich_with_show(client: &reqwest::Client, host: &str, assets: &mut [Mo
     }
 }
 
-/// Merge one `/api/show` payload into an asset (pure, unit-tested).
 fn apply_show_info(asset: &mut ModelAsset, v: &serde_json::Value) {
     use crate::model::{ModelCapability as Cap, Modality, ModelFormat};
 
-    // The FROM line names the weights blob: two tags built from the same
-    // GGUF share it even though their manifest digests differ (observed:
-    // qwen3-vl-4b:64k and :32k both FROM sha256-abababababababababababababababababababababababababababababababab…). Group by it —
-    // same weights = one asset, aliases = refs. Custom Modelfiles with
-    // `FROM <model-name>` don't carry a blob path and are left untouched.
     if let Some(mf) = v.get("modelfile").and_then(|m| m.as_str()) {
         if let Some(digest) = mf.lines().find_map(|l| {
             let rest = l.trim().strip_prefix("FROM ")?;
@@ -293,7 +262,6 @@ fn apply_show_info(asset: &mut ModelAsset, v: &serde_json::Value) {
         }
     }
 
-    // capabilities: ["completion", "tools", "vision", "thinking", …]
     if let Some(caps) = v.get("capabilities").and_then(|c| c.as_array()) {
         for c in caps.iter().filter_map(|c| c.as_str()) {
             match c {
@@ -305,15 +273,11 @@ fn apply_show_info(asset: &mut ModelAsset, v: &serde_json::Value) {
             }
         }
     }
-    // families containing "clip" indicate a vision projector.
     if let Some(fams) = v.get("details").and_then(|d| d.get("families")).and_then(|f| f.as_array()) {
         if fams.iter().filter_map(|f| f.as_str()).any(|f| f.eq_ignore_ascii_case("clip")) {
             push_modality(asset, Modality::Vision);
         }
     }
-    // Parameter count, any of three shapes ollama versions expose:
-    // details.parameter_count (number), model_info.general.parameter_count
-    // (number), details.parameter_size ("4.3B" string).
     if asset.param_count_b.is_none() {
         let from_number = v
             .get("details")
@@ -333,7 +297,6 @@ fn apply_show_info(asset: &mut ModelAsset, v: &serde_json::Value) {
             .and_then(|d| d.get("parameter_size"))
             .and_then(|p| p.as_str())
         {
-            // "4.3B" / "640M" / "7B" → billions.
             let num: f64 = size.trim_end_matches(|c: char| c.is_ascii_alphabetic()).parse().unwrap_or(0.0);
             let billions = if size.to_lowercase().ends_with('m') { num / 1000.0 } else { num };
             if billions > 0.0 {
@@ -341,7 +304,6 @@ fn apply_show_info(asset: &mut ModelAsset, v: &serde_json::Value) {
             }
         }
     }
-    // model_info: {"<arch>.context_length": N, "<arch>.embedding_length": …}
     if asset.context_max.is_none() {
         if let Some(info) = v.get("model_info").and_then(|m| m.as_object()) {
             for (k, val) in info {
@@ -368,7 +330,6 @@ fn push_modality(asset: &mut ModelAsset, m: crate::model::Modality) {
     }
 }
 
-/// `/api/ps` payload → loaded instances (vram/ttl/context).
 fn parse_ps_response(body: &str) -> Vec<LoadedInstance> {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
         return Vec::new();
@@ -401,7 +362,7 @@ fn parse_ps_response(body: &str) -> Vec<LoadedInstance> {
                     Some(LoadedInstance {
                         instance_id,
                         provider_id: "ollama".into(),
-                        model_asset_id: None, // reconcile tier-1 matches via #digest
+                        model_asset_id: None,
                         pid: None,
                         state,
                         vram_bytes: size_vram,
@@ -464,7 +425,6 @@ fn build_asset(name: &str, digest: Option<&str>, size: u64) -> ModelAsset {
     }
 }
 
-/// `qwen3:14b-q4_K_M` → ("qwen3", Some("Q4_K_M")) via tag suffix.
 fn split_tag(name: &str) -> (String, Option<String>) {
     match name.split_once(':') {
         Some((repo, tag)) => {
@@ -475,8 +435,6 @@ fn split_tag(name: &str) -> (String, Option<String>) {
     }
 }
 
-/// Parse one manifest file (`manifests/registry.ollama.ai/library/<name>/<tag>`)
-/// into an asset. content_hash = config digest; apparent = Σ layer sizes + config.
 fn parse_manifest(root: &Path, manifest_path: &Path) -> Option<ModelAsset> {
     let raw = std::fs::read_to_string(manifest_path).ok()?;
     let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
@@ -495,7 +453,6 @@ fn parse_manifest(root: &Path, manifest_path: &Path) -> Option<ModelAsset> {
             .and_then(|s| s.as_u64())
             .unwrap_or(0);
 
-    // Path layout: .../manifests/<registry>/<namespace>/<name>/<tag>
     let rel = manifest_path.strip_prefix(root.join("manifests")).ok()?;
     let comps: Vec<_> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
     if comps.len() < 4 {
@@ -509,7 +466,6 @@ fn parse_manifest(root: &Path, manifest_path: &Path) -> Option<ModelAsset> {
     };
     let digest = config_digest.as_deref();
     let mut asset = build_asset(&full_name, digest, total);
-    // Blob paths: blobs/sha256-<hex> for each layer.
     let mut paths = vec![manifest_path.to_path_buf()];
     for l in &layers {
         if let Some(d) = l.get("digest").and_then(|d| d.as_str()) {
@@ -538,7 +494,6 @@ impl ProviderAdapter for OllamaAdapter {
         let client = Self::client()?;
         let (provider, loaded, mut assets) = self.scan_live(&client).await;
         let disk_assets = self.scan_disk_manifests();
-        // Server tags win over manifest parsing when both report the same digest.
         let mut merged = disk_assets;
         for a in assets.drain(..) {
             let dup = merged.iter_mut().find(|m| {
@@ -602,7 +557,6 @@ mod tests {
 
     #[test]
     fn show_info_param_count_from_model_info_and_string() {
-        // Newer ollama: model_info.general.parameter_count (raw total).
         let mut a = build_asset("nanbeige:4.3b", Some("sha256:dd44"), 3_700_000_000);
         let v: serde_json::Value = serde_json::json!({
             "model_info": {
@@ -613,7 +567,6 @@ mod tests {
         apply_show_info(&mut a, &v);
         assert!((a.param_count_b.unwrap() - 4.169_800_704).abs() < 1e-6);
 
-        // Older ollama: details.parameter_size as a string.
         let mut b = build_asset("gemma:4b", Some("sha256:ee55"), 4_600_000_000);
         let v2: serde_json::Value = serde_json::json!({ "details": { "parameter_size": "9.2B" } });
         apply_show_info(&mut b, &v2);
@@ -627,8 +580,6 @@ mod tests {
 
     #[test]
     fn show_info_weights_digest_groups_aliases() {
-        // Two tags of one model: both FROM the same weights blob → same
-        // content hash → merge_assets unions them later.
         let blob_from = "\
 # Modelfile generated by \"ollama show\"
 # To build it run `ollama create -f Modelfile`
@@ -661,7 +612,6 @@ FROM /usr/share/ollama/.ollama/models/blobs/sha256-ababababababababababababababa
         });
         apply_show_info(&mut a, &v);
         assert!(a.modalities.contains(&crate::model::Modality::Vision));
-        // vision capability but no tools
         assert!(a.capabilities.is_empty());
     }
 
@@ -718,7 +668,6 @@ FROM /usr/share/ollama/.ollama/models/blobs/sha256-ababababababababababababababa
         );
         assert_eq!(resolve_host(&cfg), "http://10.0.0.9:1234");
         cfg.providers.get_mut("ollama").unwrap().host = None;
-        // env fallback depends on test process env; just assert no panic + default form
         let h = resolve_host(&cfg);
         assert!(h.starts_with("http://"));
     }

@@ -1,11 +1,4 @@
-//! Storage — disk breakdown, 2-stage BLAKE3 dedupe, reclaim math, staleness (`SPEC.md` §6.E).
-//!
-//! **SAFETY:** reporting paths (`disk`, `dedupe` scan, `rm` plan) are strictly
-//! read-only. The only mutating helper is `hardlink_group`, used exclusively by
-//! `dedupe --link`, which is guarded on `--yes`/TTY, same-filesystem checks,
-//! and a hard refusal to touch managed provider blob stores (Ollama blobs/
-//! manifests, HF cache). `rm` deletion lives in `main.rs` dispatch, gated the
-//! same way.
+//! Storage — disk breakdown, 2-stage BLAKE3 dedupe, reclaim math, staleness.
 
 use crate::config::Config;
 use crate::error::KestrelResult;
@@ -14,7 +7,6 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration as StdDuration, SystemTime};
 
-/// One file that survived stage 1 (size collision) with its sampled hash.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct DedupeCandidate {
     pub path: PathBuf,
@@ -22,16 +14,11 @@ pub struct DedupeCandidate {
     pub hash: String,
 }
 
-/// Reclaimable-space report (aggregated; no paths are ever touched).
 #[derive(Debug, Default, serde::Serialize)]
 pub struct ReclaimReport {
-    /// Bytes in HF-cache blob files not referenced by any snapshot symlink.
     pub orphan_blobs_bytes: u64,
-    /// Bytes in `*.incomplete` / `*.part` partial downloads.
     pub incomplete_bytes: u64,
-    /// Bytes reclaimable by hardlinking exact duplicates: Σ (len−1) × size.
     pub duplicate_bytes: u64,
-    /// Exact-duplicate groups (≥2 identical files each).
     pub duplicate_groups: Vec<Vec<PathBuf>>,
 }
 
@@ -47,7 +34,6 @@ pub fn run() -> KestrelResult<StorageReport> {
     let roots = default_roots(&cfg);
     let groups = find_exact_duplicates(&roots)?;
 
-    // Re-stat sizes for the reclaim math (cheap: only group members are read).
     let sized: Vec<Vec<(PathBuf, u64)>> = groups
         .iter()
         .map(|g| {
@@ -89,11 +75,8 @@ pub fn run() -> KestrelResult<StorageReport> {
 }
 
 // ---------------------------------------------------------------------------
-// Roots
 // ---------------------------------------------------------------------------
 
-/// Scan roots: configured `scan.extra_dirs` + per-provider `extra_model_dirs`
-/// + well-known defaults. Missing directories are tolerated (filtered out).
 pub fn default_roots(cfg: &Config) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     let mut push_existing = |p: PathBuf| {
@@ -117,7 +100,6 @@ pub fn default_roots(cfg: &Config) -> Vec<PathBuf> {
     roots
 }
 
-/// Private `~` expander (kept local so storage stays self-contained).
 fn expand_tilde(path: &str) -> PathBuf {
     if let Some(rest) = path.strip_prefix("~/") {
         if let Some(home) = home_dir() {
@@ -132,7 +114,6 @@ fn home_dir() -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Stage 1: group by exact byte size (zero content I/O)
 // ---------------------------------------------------------------------------
 
 fn group_by_size(roots: &[PathBuf]) -> BTreeMap<u64, Vec<PathBuf>> {
@@ -148,7 +129,6 @@ fn group_by_size(roots: &[PathBuf]) -> BTreeMap<u64, Vec<PathBuf>> {
                 continue;
             }
             let path = entry.path().to_path_buf();
-            // Overlapping roots (e.g. a parent dir configured as extra_dir)
             // must not make the same file look like a duplicate of itself.
             if !seen.insert(path.clone()) {
                 continue;
@@ -166,14 +146,11 @@ fn fs_size(path: &Path) -> Option<u64> {
 }
 
 // ---------------------------------------------------------------------------
-// Stage 2: sampled BLAKE3 (head 4 MiB + middle 4 MiB + tail 4 MiB)
 // ---------------------------------------------------------------------------
 
 const CHUNK: u64 = 4 * 1024 * 1024;
-const WHOLE_FILE_LIMIT: u64 = 3 * CHUNK; // < 12 MiB → hash whole file
+const WHOLE_FILE_LIMIT: u64 = 3 * CHUNK;
 
-/// Sampled BLAKE3 over head/middle/tail 4 MiB chunks (whole file when small).
-/// SSD-friendly: at most 12 MiB read per file regardless of model size.
 pub fn sample_hash(path: &Path) -> KestrelResult<String> {
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
@@ -198,7 +175,7 @@ fn hash_range(file: &mut std::fs::File, offset: u64, len: u64, hasher: &mut blak
         let want = buf.len().min(remaining as usize);
         let got = file.read(&mut buf[..want])?;
         if got == 0 {
-            break; // file shrank mid-read; sample is still deterministic enough
+            break;
         }
         hasher.update(&buf[..got]);
         remaining -= got as u64;
@@ -206,14 +183,12 @@ fn hash_range(file: &mut std::fs::File, offset: u64, len: u64, hasher: &mut blak
     Ok(())
 }
 
-/// Two-stage exact duplicate detection: size grouping, then sampled BLAKE3
-/// over the survivors. Returns only groups with ≥2 identical members.
 pub fn find_exact_duplicates(roots: &[PathBuf]) -> KestrelResult<Vec<Vec<PathBuf>>> {
     let by_size = group_by_size(roots);
     let mut by_hash: BTreeMap<(u64, String), Vec<PathBuf>> = BTreeMap::new();
     for (size, paths) in by_size {
         if paths.len() < 2 {
-            continue; // unique size → cannot have a duplicate
+            continue;
         }
         for path in paths {
             match sample_hash(&path) {
@@ -228,8 +203,6 @@ pub fn find_exact_duplicates(roots: &[PathBuf]) -> KestrelResult<Vec<Vec<PathBuf
         .collect())
 }
 
-/// Pure reclaim math: Σ over groups of (len − 1) × file_size.
-/// Robust to mixed sizes: every member but the largest is reclaimable.
 pub fn reclaim_from_groups(groups: &[Vec<(PathBuf, u64)>]) -> u64 {
     groups
         .iter()
@@ -243,7 +216,6 @@ pub fn reclaim_from_groups(groups: &[Vec<(PathBuf, u64)>]) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// Incomplete downloads & orphan HF blobs
 // ---------------------------------------------------------------------------
 
 fn is_incomplete(name: &str) -> bool {
@@ -268,15 +240,10 @@ fn incomplete_bytes(roots: &[PathBuf]) -> u64 {
     total
 }
 
-/// Orphan blob detection in the HF hub cache: a file under any `blobs/`
-/// directory whose filename is not the target of any snapshot symlink.
-/// Cheap pass: collect referenced blob filenames from symlink targets, then
-/// subtract. Returns (orphan bytes, orphan count); (0, 0) without a cache root.
 pub fn orphan_blobs(cfg: &Config) -> (u64, usize) {
     let Some(root) = hf_cache_root(cfg) else {
         return (0, 0);
     };
-    // Referenced blob filenames (symlink targets under snapshots/).
     let mut referenced: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut blobs_dirs: Vec<PathBuf> = Vec::new();
     for entry in walkdir::WalkDir::new(&root)
@@ -321,7 +288,6 @@ pub fn orphan_blobs(cfg: &Config) -> (u64, usize) {
 }
 
 fn hf_cache_root(cfg: &Config) -> Option<PathBuf> {
-    // Respect HF_HUB_CACHE first, then the default hub path.
     if let Ok(v) = std::env::var("HF_HUB_CACHE") {
         if !v.is_empty() {
             return Some(PathBuf::from(v));
@@ -329,15 +295,13 @@ fn hf_cache_root(cfg: &Config) -> Option<PathBuf> {
     }
     let mut root = PathBuf::from(home_dir()?);
     root.push(".cache/huggingface/hub");
-    let _ = cfg; // config has no HF override today; kept for future use
+    let _ = cfg;
     root.is_dir().then_some(root)
 }
 
 // ---------------------------------------------------------------------------
-// Staleness
 // ---------------------------------------------------------------------------
 
-/// Files under `roots` whose mtime is older than `older_than_days`.
 pub fn stale_files(roots: &[PathBuf], older_than_days: u64) -> KestrelResult<Vec<PathBuf>> {
     let cutoff = SystemTime::now() - StdDuration::from_secs(older_than_days.saturating_mul(86_400));
     let mut out = Vec::new();
@@ -363,10 +327,8 @@ pub fn stale_files(roots: &[PathBuf], older_than_days: u64) -> KestrelResult<Vec
 }
 
 // ---------------------------------------------------------------------------
-// Formatting
 // ---------------------------------------------------------------------------
 
-/// `8.4 GB`-style human sizes (decimal GB, one decimal below 100 GB).
 pub fn human_bytes(bytes: u64) -> String {
     const GB: f64 = 1e9;
     const MB: f64 = 1e6;
@@ -384,11 +346,9 @@ pub fn human_bytes(bytes: u64) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// dedupe --link (destructive; guarded by main.rs dry-run/--yes contract)
 // ---------------------------------------------------------------------------
 
-/// Blob stores that must never be mutated by dedupe/rm (SPEC §6.E): Ollama's
-/// content-addressed blob dir and the HF hub cache (Xet blobs are shared).
+/// Blob stores that must never be mutated by dedupe/rm Ollama's
 pub fn managed_roots(cfg: &Config) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut ollama_models = std::env::var("OLLAMA_MODELS")
@@ -398,7 +358,6 @@ pub fn managed_roots(cfg: &Config) -> Vec<PathBuf> {
     if ollama_models.is_none() {
         if let Some(home) = std::env::var("HOME").ok().filter(|h| !h.is_empty()) {
             let user = Path::new(&home).join(".ollama/models");
-            // System-service installs keep blobs under /usr/share/ollama.
             let system = PathBuf::from("/usr/share/ollama/.ollama/models");
             ollama_models = Some(if user.exists() { user } else { system });
         }
@@ -417,29 +376,24 @@ fn is_under(path: &Path, root: &Path) -> bool {
     path.starts_with(root)
 }
 
-/// Replace exact-duplicate files in `group` with hardlinks to the first file.
-/// Refuses: cross-filesystem members (st_dev mismatch) and any path under a
-/// managed blob store. Returns reclaimed bytes.
 #[cfg(unix)]
 pub fn hardlink_group(group: &[PathBuf], managed: &[PathBuf]) -> KestrelResult<u64> {
-    use std::os::unix::fs::MetadataExt as _; // .dev() — portable across unix
+    use std::os::unix::fs::MetadataExt as _;
     let Some(keep) = group.first() else {
         return Ok(0);
     };
     let keep_meta = std::fs::metadata(keep)?;
     let mut reclaimed = 0u64;
     for other in &group[1..] {
-        // A member that vanished between scan and link is simply skipped —
         // there is nothing left to reclaim (and never a reason to fail the
-        // whole group for it).
         let Ok(other_meta) = std::fs::metadata(other) else {
             continue;
         };
         if other_meta.dev() != keep_meta.dev() {
-            continue; // cross-device: hardlink impossible
+            continue;
         }
         if managed.iter().any(|m| is_under(other, m)) {
-            continue; // managed blob store: strictly refused
+            continue;
         }
         let size = other_meta.len();
         std::fs::remove_file(other)?;
@@ -456,9 +410,6 @@ pub fn hardlink_group(_group: &[PathBuf], _managed: &[PathBuf]) -> KestrelResult
     ))
 }
 
-/// Delete the files backing `asset`-like paths, skipping managed stores.
-/// Returns reclaimed bytes (best-effort: NotFound entries contribute their
-/// last-known size but no I/O).
 pub fn delete_paths(paths: &[PathBuf], managed: &[PathBuf]) -> u64 {
     let mut reclaimed = 0u64;
     for p in paths {
@@ -476,13 +427,9 @@ pub fn delete_paths(paths: &[PathBuf], managed: &[PathBuf]) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// Safe destructive helpers (`dedupe --link` only — still no silent mutation)
 // ---------------------------------------------------------------------------
 
-/// True when `path` sits inside a managed provider blob store (Ollama
-/// `models/blobs`, `HF_HUB_CACHE` / default HF hub root). `dedupe --link` and
 /// `rm` must NEVER mutate files under these — providers manage their own
-/// content-addressed layouts.
 pub fn is_managed_blob_path(path: &Path) -> bool {
     let mut roots: Vec<PathBuf> = Vec::new();
     let ollama_models = std::env::var("OLLAMA_MODELS")
@@ -492,7 +439,7 @@ pub fn is_managed_blob_path(path: &Path) -> bool {
         .or_else(|| home_dir().map(|h| Path::new(&h).join(".ollama/models")));
     if let Some(m) = ollama_models {
         roots.push(m.join("blobs"));
-        roots.push(m.join("manifests")); // manifests reference blobs — also managed
+        roots.push(m.join("manifests"));
     }
     if let Some(hf) = std::env::var("HF_HUB_CACHE")
         .ok()
@@ -507,9 +454,6 @@ pub fn is_managed_blob_path(path: &Path) -> bool {
     roots.iter().any(|r| path.starts_with(r))
 }
 
-/// Same-filesystem check for hardlinking. POSIX: `st_dev` comparison.
-/// Windows fallback: `false` (hardlink dedupe is hash-based there, and the
-/// `st_dev` field doesn't exist) — content-hash dedupe still applies.
 #[cfg(unix)]
 pub fn same_device(a: &Path, b: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -524,7 +468,6 @@ pub fn same_device(_a: &Path, _b: &Path) -> bool {
     false
 }
 
-// Tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -557,15 +500,13 @@ mod tests {
 
     #[test]
     fn sample_hash_large_files_sampled_correctly() {
-        // 20 MiB files: > 12 MiB → sampled path. Same head/mid/tail but a
-        // differing byte in the ignored gap → same sampled hash (by design).
         let tmp = tempfile::tempdir().unwrap();
         let make = |name: &str, gap_byte: u8| {
             let p = tmp.path().join(name);
             let mut f = File::create(&p).unwrap();
-            f.write_all(&vec![1u8; 4 * 1024 * 1024]).unwrap(); // head
-            f.write_all(&vec![gap_byte; 4 * 1024 * 1024]).unwrap(); // middle region
-            f.write_all(&vec![2u8; 4 * 1024 * 1024]).unwrap(); // tail
+            f.write_all(&vec![1u8; 4 * 1024 * 1024]).unwrap();
+            f.write_all(&vec![gap_byte; 4 * 1024 * 1024]).unwrap();
+            f.write_all(&vec![2u8; 4 * 1024 * 1024]).unwrap();
             p
         };
         let a = make("a.bin", 3);
@@ -640,7 +581,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)] // hardlink creation via `ln` semantics is POSIX-only
+    #[cfg(unix)]
     fn hardlink_group_reclaims_and_shares_inode() {
         use std::os::unix::fs::MetadataExt;
         let tmp = tempfile::tempdir().unwrap();
@@ -657,7 +598,6 @@ mod tests {
         );
         assert_eq!(ia, ib);
         assert_eq!(ia, ic);
-        // Content is intact through every name.
         assert_eq!(std::fs::read(&c).unwrap(), b"identical model bytes");
     }
 
@@ -666,8 +606,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let a = write_file(tmp.path(), "a.bin", b"same");
         let b = write_file(tmp.path(), "b.bin", b"same");
-        // A member that vanished between scan and link is skipped (nothing to
-        // reclaim); the remaining valid duplicate is still linked.
         let ghost = tmp.path().join("ghost.bin");
         let reclaimed = hardlink_group(&[a.clone(), ghost, b.clone()], &[]).unwrap();
         assert_eq!(reclaimed, b"same".len() as u64, "ghost skipped, b linked");
@@ -682,8 +620,6 @@ mod tests {
 
     #[test]
     fn managed_blob_store_detection() {
-        // Force-managed paths derived from this test's env are checked against
-        // well-known layouts; on CI without $HOME the HOME default still applies.
         if let Some(home) = home_dir() {
             let blob = Path::new(&home).join(".ollama/models/blobs/sha256-abc");
             assert!(is_managed_blob_path(&blob), "ollama blob must be managed");
@@ -691,7 +627,6 @@ mod tests {
             assert!(is_managed_blob_path(&manifest));
             assert!(!is_managed_blob_path(&Path::new(&home).join("models/x.gguf")));
         }
-        // Managed roots themselves count too.
         if let Ok(hf) = std::env::var("HF_HUB_CACHE") {
             assert!(is_managed_blob_path(&Path::new(&hf).join("blobs/xyz")));
         }
@@ -710,7 +645,6 @@ mod tests {
         use std::os::unix::fs::MetadataExt as _;
         let meta = std::fs::metadata(&a).unwrap();
         assert_eq!(meta.nlink(), 3, "all three paths are now one inode");
-        // Content survived (it is the same inode).
         assert_eq!(std::fs::read(&b).unwrap(), b"identical-model-bytes");
     }
 

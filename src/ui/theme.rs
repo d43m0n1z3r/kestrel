@@ -1,16 +1,10 @@
-//! TUI theme — `SPEC.md` §6.B palette & accessibility.
-//!
-//! Truecolor neutral theme: terminal default background, muted slate borders and
-//! labels, distinct per-provider badge colors (cyan Ollama, violet LM Studio,
-//! emerald llama.cpp, amber vLLM, rose SGLang, blue HF/MLX). Falls back to the
-//! basic 8/16-color set when truecolor is unsupported, and to `Color::Reset`
-//! everywhere when `NO_COLOR` is set or `--no-color` is passed.
+//! TUI theme palette & accessibility.
 
 use ratatui::style::Color;
 
 use crate::model::InstanceState;
 
-/// Palette used by every TUI zone (`SPEC.md` §6.B).
+/// Palette used by every TUI zone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
     pub border: Color,
@@ -28,11 +22,7 @@ pub struct Theme {
 }
 
 impl Theme {
-    /// Detect the palette from `--no-color` plus the environment.
-    ///
-    /// Precedence (`SPEC.md` §6.B): `NO_COLOR` → everything reset;
-    /// truecolor support (`COLORTERM=truecolor` / `TERM` kitty or 24-bit) →
-    /// full palette; otherwise basic 8/16-color approximations.
+    /// Precedence: `NO_COLOR` → everything reset;
     pub fn detect(no_color: bool) -> Self {
         let no_color_env = std::env::var_os("NO_COLOR").is_some();
         let colorterm = std::env::var("COLORTERM").ok();
@@ -40,8 +30,6 @@ impl Theme {
         Self::detect_with(no_color, no_color_env, colorterm.as_deref(), term.as_deref())
     }
 
-    /// Pure core of [`Theme::detect`] so color detection stays unit-testable
-    /// without mutating process environment state.
     pub fn detect_with(
         no_color: bool,
         no_color_env: bool,
@@ -58,7 +46,6 @@ impl Theme {
         }
     }
 
-    /// Map a provider badge label (`ProviderKind::label()`) to its palette color.
     /// Unknown labels degrade to the neutral label color — never panic.
     pub fn provider_color(&self, label: &str) -> Color {
         match label {
@@ -72,8 +59,6 @@ impl Theme {
         }
     }
 
-    /// Semantic status pill: `● READY` / `◐ LOADING` / `▲ BUSY` / `○ IDLE` /
-    /// `✕ ERROR` / `◌ EVICTING` with its palette color.
     pub fn status_glyph_and_color(state: InstanceState, theme: &Self) -> (&'static str, Color) {
         let color = match state {
             InstanceState::Ready => theme.ok,
@@ -101,25 +86,23 @@ impl Theme {
         }
     }
 
-    /// Full truecolor palette (muted slate chrome + Tailwind-adjacent badges).
     fn truecolor() -> Self {
         Self {
-            border: Color::Rgb(90, 100, 115),    // muted slate
-            label: Color::Rgb(148, 163, 184),    // slate-400
-            dim: Color::Rgb(100, 108, 120),      // dim slate
-            ok: Color::Rgb(52, 211, 153),        // emerald
-            warn: Color::Rgb(245, 180, 60),      // amber
-            err: Color::Rgb(248, 100, 112),      // red/rose
-            provider_ollama: Color::Rgb(56, 215, 255),   // cyan
-            provider_lmstudio: Color::Rgb(167, 120, 255), // violet
-            provider_llamacpp: Color::Rgb(80, 230, 160),  // emerald
-            provider_vllm: Color::Rgb(255, 190, 70),      // amber
-            provider_sglang: Color::Rgb(255, 120, 160),   // rose
-            provider_hf: Color::Rgb(90, 160, 255),        // blue
+            border: Color::Rgb(90, 100, 115),
+            label: Color::Rgb(148, 163, 184),
+            dim: Color::Rgb(100, 108, 120),
+            ok: Color::Rgb(52, 211, 153),
+            warn: Color::Rgb(245, 180, 60),
+            err: Color::Rgb(248, 100, 112),
+            provider_ollama: Color::Rgb(56, 215, 255),
+            provider_lmstudio: Color::Rgb(167, 120, 255),
+            provider_llamacpp: Color::Rgb(80, 230, 160),
+            provider_vllm: Color::Rgb(255, 190, 70),
+            provider_sglang: Color::Rgb(255, 120, 160),
+            provider_hf: Color::Rgb(90, 160, 255),
         }
     }
 
-    /// Basic 8/16-color approximations for terminals without truecolor.
     fn basic() -> Self {
         Self {
             border: Color::DarkGray,
@@ -138,8 +121,6 @@ impl Theme {
     }
 }
 
-/// Truecolor support: `COLORTERM=truecolor|24bit`, or a known 24-bit TERM
-/// (kitty, -direct, -truecolor suffixes).
 fn supports_truecolor(colorterm: Option<&str>, term: Option<&str>) -> bool {
     if let Some(ct) = colorterm {
         let ct = ct.to_ascii_lowercase();
@@ -183,7 +164,6 @@ mod tests {
     #[test]
     fn no_color_env_disables_everything() {
         assert!(is_reset(&Theme::detect_with(false, true, Some("truecolor"), Some("xterm-kitty"))));
-        // NO_COLOR wins even when both flag and truecolor are present.
         assert!(is_reset(&Theme::detect_with(true, true, Some("truecolor"), None)));
     }
 

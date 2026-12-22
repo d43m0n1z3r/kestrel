@@ -1,13 +1,8 @@
-//! Human-readable table printers + CSV/byte formatting shared by CLI commands
-//! (`SPEC.md` §6.H output contracts). All printers are pure stdout writers —
-//! no color codes here (tables are for scripts and humans; NO_COLOR applies
-//! to the TUI palette, see `theme`).
+//! Shared output formatting: human sizes, CSV escaping, and table/JSON render helpers.
 
 use crate::hw::HardwareSnapshot;
 use crate::model::{ModelAsset, Provider, Snapshot};
 
-/// Decimal (1000-based) byte formatting, matching the existing `gb()` scale:
-/// `0 B`, `999 B`, `1.0 KB`, `15.2 GB`, `1.1 TB`.
 pub fn fmt_bytes(bytes: u64) -> String {
     const UNITS: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
     if bytes == 0 {
@@ -30,7 +25,6 @@ fn gb(bytes: u64) -> String {
     fmt_bytes(bytes)
 }
 
-/// Escape one CSV field — quote only when required, doubling inner quotes.
 pub fn csv_escape(s: &str) -> String {
     if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
         format!("\"{}\"", s.replace('"', "\"\""))
@@ -39,7 +33,6 @@ pub fn csv_escape(s: &str) -> String {
     }
 }
 
-/// One-shot snapshot: per-GPU lines, RAM, counts, warnings (`kestrel status`).
 pub fn print_status_table(snap: &Snapshot) {
     println!(
         "kestrel {} — {}",
@@ -108,7 +101,6 @@ pub fn print_status_table(snap: &Snapshot) {
     }
 }
 
-/// Disk-truth inventory (`kestrel ls`): apparent + unique footprint.
 pub fn print_models_table(models: &[ModelAsset]) {
     println!(
         "{:<44} {:<12} {:<8} {:>10} {:>10}  {}",
@@ -127,7 +119,6 @@ pub fn print_models_table(models: &[ModelAsset]) {
     }
 }
 
-/// Detected runtimes (`kestrel providers`): bind, port, version, auth.
 pub fn print_providers_table(providers: &[Provider]) {
     println!(
         "{:<20} {:<10} {:<12} {:<16} {:>6}  {:<12} {}",
@@ -151,8 +142,7 @@ pub fn print_providers_table(providers: &[Provider]) {
     }
 }
 
-/// Hardware telemetry (`kestrel hw`): GPUs, RAM, unattributed VRAM, disks,
-/// top-5 RSS PIDs (`SPEC.md` §6.C per-PID attribution).
+/// top-5 RSS PIDs (per-PID attribution).
 pub fn print_hw(snap: &HardwareSnapshot) {
     if snap.host.gpus.is_empty() {
         println!("GPU: none detected");
@@ -198,8 +188,6 @@ pub fn print_hw(snap: &HardwareSnapshot) {
     }
 }
 
-/// Zero-load inspection (`kestrel inspect <path>`): header metadata,
-/// companion files and cross-provider refs — no tensor I/O.
 pub fn print_inspect(asset: &ModelAsset) {
     println!("name:         {}", asset.display_name);
     println!("canonical_id: {}", asset.canonical_id);
@@ -230,8 +218,7 @@ pub fn print_inspect(asset: &ModelAsset) {
     }
 }
 
-/// CSV inventory (`--csv` output mode, `SPEC.md` §6.H): header row + one row
-/// per model, RFC-4180 quoting for commas/quotes/newlines.
+/// CSV inventory (`--csv` output mode,): header row + one row
 pub fn print_csv_models(models: &[ModelAsset]) {
     println!(
         "canonical_id,display_name,format,quantization,apparent_bytes,unique_bytes,integrity_status"
@@ -272,10 +259,9 @@ mod tests {
 
     #[test]
     fn bytes_decimal_boundaries() {
-        // 1000-based per existing gb() convention
         assert_eq!(fmt_bytes(1000), "1.0 KB");
         assert_eq!(fmt_bytes(1_234), "1.2 KB");
-        assert_eq!(fmt_bytes(999_999), "1000.0 KB"); // boundary rounds up before unit bump
+        assert_eq!(fmt_bytes(999_999), "1000.0 KB");
         assert_eq!(fmt_bytes(1_000_000), "1.0 MB");
         assert_eq!(fmt_bytes(15_200_000_000), "15.2 GB");
         assert_eq!(fmt_bytes(1_100_000_000_000), "1.1 TB");
@@ -285,7 +271,7 @@ mod tests {
     fn bytes_very_large_and_exact_units() {
         assert_eq!(fmt_bytes(24_000_000_000), "24.0 GB");
         assert_eq!(fmt_bytes(1_000_000_000_000_000), "1.0 PB");
-        assert_eq!(fmt_bytes(u64::MAX), "18446.7 PB"); // saturates at last unit
+        assert_eq!(fmt_bytes(u64::MAX), "18446.7 PB");
     }
 
     #[test]

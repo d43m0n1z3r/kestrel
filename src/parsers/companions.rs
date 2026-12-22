@@ -1,20 +1,15 @@
-//! Companion file linking — mmproj projectors, LoRA adapters, tokenizer files,
-//! split shards (`SPEC.md` §6.A multimodal awareness).
+//! Companion-file linking: mmproj projectors, LoRA adapters, tokenizer files, split shards.
 
 use crate::model::{Companion, CompanionKind};
 use std::path::{Path, PathBuf};
 
-/// Result of scanning a model file's sibling directory for companions.
 #[derive(Debug, Clone, Default)]
 pub struct CompanionReport {
     pub companions: Vec<Companion>,
-    /// mmproj present but no vision-capable base — surfaced by inspect.
     pub unpaired_mmproj: bool,
-    /// Split shard referenced but missing on disk.
     pub missing_shards: Vec<PathBuf>,
 }
 
-/// Scan sibling files of `model_path` and link companions.
 pub fn link_companions(model_path: &Path) -> CompanionReport {
     let mut report = CompanionReport::default();
     let Some(dir) = model_path.parent() else {
@@ -64,7 +59,6 @@ pub fn link_companions(model_path: &Path) -> CompanionReport {
     report
 }
 
-/// `model-00001-of-00003.gguf` style sibling shards of `stem`.
 fn is_shard_of(name: &str, stem: &str) -> bool {
     name.starts_with(&format!("{stem}-"))
         && name.contains("-of-")

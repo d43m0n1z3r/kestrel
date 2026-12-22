@@ -1,17 +1,12 @@
-//! Canonical data model — `SPEC.md` §4.
-//!
-//! Two-plane visibility: `ModelAsset` (disk truth) + `LoadedInstance` (runtime truth),
-//! reconciled by `reconcile::reconcile` with no ghost duplicates.
+//! Canonical data model
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// Schema version stamped on every `--json` envelope.
 pub const SCHEMA_VERSION: &str = "1.0";
 
 // ---------------------------------------------------------------------------
-// Enums
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -31,7 +26,6 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
-    /// Short badge label used by the TUI and tables.
     pub fn label(self) -> &'static str {
         match self {
             Self::Ollama => "ollama",
@@ -68,8 +62,7 @@ pub enum ApiDialect {
     Native,
 }
 
-/// Capability bitflags for a provider (`SPEC.md` §4 `Provider.capabilities`).
-/// Serializes as its raw bits so JSON stays compact.
+/// Capability bitflags for a provider (`Provider.capabilities`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Capability(u32);
@@ -153,7 +146,6 @@ pub enum InstanceState {
 }
 
 impl InstanceState {
-    /// Status-pill glyph used in the TUI (`● READY`, `◐ LOADING`, `▲ BUSY`, `○ IDLE`, `✕ ERROR`).
     pub fn glyph(self) -> &'static str {
         match self {
             Self::Loading => "◐",
@@ -167,7 +159,6 @@ impl InstanceState {
 }
 
 // ---------------------------------------------------------------------------
-// Companion files (mmproj projectors, LoRA adapters, tokenizer files)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,47 +179,34 @@ pub struct Companion {
 }
 
 // ---------------------------------------------------------------------------
-// Provider references
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderRef {
-    /// Stable provider instance id, e.g. `ollama`, `llama_cpp:9931`.
     pub provider_id: String,
     pub kind: ProviderKind,
-    /// Provider-local handle: Ollama tag, LM Studio `publisher/model`, HF repo id.
     pub local_ref: String,
-    /// Quantization as reported by this provider (may differ per ref).
     pub quantization: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
-// ModelAsset — Disk Truth
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelAsset {
-    /// Deterministic unified id (`<format>:<family>:<quant>:<content_hash8>`).
     pub canonical_id: String,
     pub display_name: String,
     pub provider_refs: Vec<ProviderRef>,
-    /// Physical paths (manifest + blob/shard paths).
     pub storage_paths: Vec<PathBuf>,
     pub family: Option<String>,
     pub architecture: Option<String>,
-    /// Parameter count in billions.
     pub param_count_b: Option<f64>,
     pub format: ModelFormat,
     pub quantization: Option<String>,
-    /// Logical file size.
     pub apparent_bytes: u64,
-    /// True disk footprint accounting for hardlinks/shared blobs.
     pub unique_bytes: u64,
-    /// Fast sampled BLAKE3 (upgradable to full BLAKE3 / SHA-256).
     pub content_hash: Option<String>,
-    /// Shared id for exact byte-identical files.
     pub dedupe_group_id: Option<String>,
-    /// Max native context length (omitted for non-LLM modalities).
     pub context_max: Option<u64>,
     pub modalities: Vec<Modality>,
     pub capabilities: Vec<ModelCapability>,
@@ -240,23 +218,18 @@ pub struct ModelAsset {
 }
 
 // ---------------------------------------------------------------------------
-// LoadedInstance — Runtime Truth
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoadedInstance {
-    /// Unique runtime handle.
     pub instance_id: String,
-    /// Owning `Provider.id`.
     pub provider_id: String,
     /// Linked `ModelAsset.canonical_id` — `None` = external/unmapped (never a ghost dupe).
     pub model_asset_id: Option<String>,
     pub pid: Option<u32>,
     pub state: InstanceState,
-    /// Measured (or attributed) GPU / host memory.
     pub vram_bytes: u64,
     pub ram_bytes: u64,
-    /// Percentage residing in VRAM (0..=100).
     pub gpu_split_pct: Option<f32>,
     pub gpu_indices: Vec<u32>,
     pub ctx_configured: Option<u64>,
@@ -273,18 +246,15 @@ pub struct LoadedInstance {
 }
 
 // ---------------------------------------------------------------------------
-// Provider — live discovery result
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Provider {
-    /// Stable instance id (e.g. `ollama`, `llama_cpp:9931`).
     pub id: String,
     pub kind: ProviderKind,
     pub status: ProviderStatus,
     pub version: Option<String>,
     pub pid: Option<u32>,
-    /// Actual bind IP — `doctor` flags `0.0.0.0`.
     pub bind_addr: Option<String>,
     pub port: Option<u16>,
     pub base_urls: Vec<String>,
@@ -294,7 +264,6 @@ pub struct Provider {
 }
 
 // ---------------------------------------------------------------------------
-// Hardware snapshot
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -313,20 +282,16 @@ pub struct HostInfo {
     pub gpus: Vec<Gpu>,
     pub ram_used_bytes: u64,
     pub ram_total_bytes: u64,
-    /// Whole-system CPU utilization (0..=100) from the last refresh.
     #[serde(default)]
     pub cpu_usage_pct: f32,
-    /// CPU model name, e.g. `AMD Ryzen 9 7945HX` — empty when undetectable.
     #[serde(default)]
     pub cpu_model: String,
-    /// Pretty OS name (`Fedora Linux 43`), hostname, kernel release.
     #[serde(default)]
     pub os_name: String,
     #[serde(default)]
     pub hostname: String,
     #[serde(default)]
     pub kernel: String,
-    /// Root filesystem usage (cached ~10 s — the statvfs sweep is the slow
     /// path on FUSE/NTFS mounts and must not ride the 1 s TUI tick).
     #[serde(default)]
     pub disk_used_bytes: u64,
@@ -335,7 +300,6 @@ pub struct HostInfo {
 }
 
 // ---------------------------------------------------------------------------
-// Versioned JSON envelope (`--json`)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -364,10 +328,8 @@ impl Snapshot {
 }
 
 // ---------------------------------------------------------------------------
-// Helpers
 // ---------------------------------------------------------------------------
 
-/// Build a deterministic canonical id for an asset.
 pub fn canonical_id(
     format: ModelFormat,
     family: Option<&str>,

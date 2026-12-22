@@ -1,10 +1,4 @@
-//! Reconciliation engine — merges disk truth + live truth with **no ghost dupes**
-//! (`SPEC.md` §3). Ranked matching strategy:
-//! 1. content digest match
-//! 2. canonical resolved file path / symlink target
-//! 3. provider repo id + quantization
-//! 4. configured alias
-//! 5. fallback: unmapped external instance (`model_asset_id: None`)
+//! Links LoadedInstance records back to disk ModelAssets across ranked match tiers (no ghosts).
 
 use crate::model::{LoadedInstance, ModelAsset};
 use std::collections::HashMap;
@@ -13,19 +7,12 @@ use std::collections::HashMap;
 pub struct ReconcileReport {
     pub models: Vec<ModelAsset>,
     pub loaded: Vec<LoadedInstance>,
-    /// Instances that matched no disk asset (labeled external/unmapped).
     pub unmapped: Vec<String>,
 }
 
-/// Link every `LoadedInstance` back to its exact `ModelAsset`.
 pub fn reconcile(models: Vec<ModelAsset>, mut loaded: Vec<LoadedInstance>) -> ReconcileReport {
-    // Multiple adapters see the same file (raw_dir scans ~/models; the running
-    // llama-server re-parses its `-m` path) — without merging, every loaded
-    // model produced a duplicate inventory row (observed live with
-    // Ternary-Bonsai).
     let models = merge_assets(models);
 
-    // Index disk assets for each matching tier.
     let mut by_hash: HashMap<String, usize> = HashMap::new();
     let mut by_path: HashMap<String, usize> = HashMap::new();
     let mut by_ref: HashMap<String, usize> = HashMap::new();
@@ -61,7 +48,6 @@ pub fn reconcile(models: Vec<ModelAsset>, mut loaded: Vec<LoadedInstance>) -> Re
                 inst.model_asset_id = Some(models[idx].canonical_id.clone());
             }
             None => {
-                // Tier 5 fallback: keep, clearly labeled external/unmapped.
                 inst.model_asset_id = None;
                 unmapped.push(inst.instance_id.clone());
             }
@@ -71,15 +57,11 @@ pub fn reconcile(models: Vec<ModelAsset>, mut loaded: Vec<LoadedInstance>) -> Re
     ReconcileReport { models, loaded, unmapped }
 }
 
-/// Tier 1: instance carries a content digest key we can match.
 fn match_tier1_hash(
     inst: &LoadedInstance,
     by_hash: &HashMap<String, usize>,
     models: &[ModelAsset],
 ) -> Option<usize> {
-    // Endpoint url or instance id may embed a digest — providers set this
-    // via LoadedInstance fields in phase 2; here we match on provider-side hash
-    // recorded as instance_id suffix `#<hash>`.
     let hash = inst.instance_id.split('#').nth(1)?;
     by_hash.get(hash).copied().or_else(|| {
         models
@@ -88,8 +70,6 @@ fn match_tier1_hash(
     })
 }
 
-/// Tier 2: resolved path / symlink target match (llama-server -m, HF symlinks).
-/// Convention: `instance_id = "path:<model path>"` (endpoint_url is optional
 /// context — it must NOT gate path matching).
 fn match_tier2_path(inst: &LoadedInstance, by_path: &HashMap<String, usize>) -> Option<usize> {
     let path = std::path::PathBuf::from(inst.instance_id.strip_prefix("path:")?);
@@ -99,33 +79,22 @@ fn match_tier2_path(inst: &LoadedInstance, by_path: &HashMap<String, usize>) -> 
     by_path.get(&path.to_string_lossy().into_owned()).copied()
 }
 
-/// Tier 3: provider id + local ref (repo id / quantization) match.
 fn match_tier3_ref(
     inst: &LoadedInstance,
     by_ref: &HashMap<String, usize>,
     _models: &[ModelAsset],
 ) -> Option<usize> {
-    // instance_id convention: `<provider_id>:<local_ref>`
     if let Some(idx) = by_ref.get(&inst.instance_id) {
         return Some(*idx);
     }
-    // Ollama instance ids carry a digest/tag suffix (`ollama:tag#x`) while
-    // refs are bare `ollama:tag` — observed live: the running instance stayed
-    // unmapped because of the suffix.
     if let Some((base, _)) = inst.instance_id.split_once('#') {
         if let Some(idx) = by_ref.get(base) {
             return Some(*idx);
         }
     }
-    // Last resort within tier 3: display-name containment is NOT used (too loose).
-    // Providers set provider_ref on instance_id in phase 2; fall through.
     None
 }
 
-/// Merge duplicate assets describing the SAME underlying model file.
-/// Matching keys, strongest first: canonical id, content hash, canonicalized
-/// storage path. Merged assets keep the richer metadata (content-hashed
-/// fields win) and union their storage paths + provider refs.
 pub fn merge_assets(models: Vec<ModelAsset>) -> Vec<ModelAsset> {
     let mut merged: Vec<ModelAsset> = Vec::with_capacity(models.len());
     let mut by_id: HashMap<String, usize> = HashMap::new();
@@ -134,7 +103,6 @@ pub fn merge_assets(models: Vec<ModelAsset>) -> Vec<ModelAsset> {
 
     for m in models {
         let mut target: Option<usize> = None;
-        // `:unknown` ids are not content-derived (parse failed / no hash) —
         // two distinct files can collide on them, so they never merge by id.
         let id_key = if m.canonical_id.contains(":unknown") {
             None
@@ -184,13 +152,10 @@ pub fn merge_assets(models: Vec<ModelAsset>) -> Vec<ModelAsset> {
     merged
 }
 
-/// Absorb `b` into `a`, keeping the richer value per field and unioning
-/// storage paths + provider refs.
 fn merge_into(a: &mut ModelAsset, b: ModelAsset) {
     if a.content_hash.is_none() {
         a.content_hash = b.content_hash.clone();
     }
-    // A successful parse beats a corrupt-synthetic twin.
     if a.integrity_status != crate::model::IntegrityStatus::Ok {
         a.integrity_status = b.integrity_status;
     }
@@ -305,7 +270,6 @@ mod tests {
 
     #[test]
     fn same_canonical_id_merges_into_one_asset() {
-        // raw_dir scan + running-server scan both produce this asset.
         let a = asset("gguf:qwen35:Q2_0:abc12345", Some("abc12345"));
         let mut b = asset("gguf:qwen35:Q2_0:abc12345", Some("abc12345"));
         b.provider_refs.clear();
@@ -328,7 +292,6 @@ mod tests {
         b.storage_paths = vec!["/models/dupe.gguf".into()];
         let report = reconcile(vec![a, b], vec![]);
         assert_eq!(report.models.len(), 1, "path-keyed merge");
-        // Richer metadata survives the merge.
         assert_eq!(report.models[0].content_hash.as_deref(), Some("abc12345"));
     }
 

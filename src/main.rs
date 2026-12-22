@@ -1,7 +1,4 @@
-//! kestrel — entrypoint, clap dispatch, deterministic exit codes (`SPEC.md` §6.H).
-//! 0 = OK · 1 = runtime · 2 = invalid args · 3 = degraded · 4 = unreachable · 5 = OOM
-//!
-//! The binary is a thin dispatch layer; everything lives in the `kestrel` lib.
+//! kestrel — entrypoint, clap dispatch, deterministic exit codes.
 
 use clap::Parser;
 use kestrel::cli::{Cli, Command};
@@ -16,9 +13,6 @@ use kestrel::daemon;
 use kestrel::proxy;
 
 fn main() {
-    // Restore default SIGPIPE handling: `kestrel ls | head` should exit 0
-    // (141) silently instead of panicking on EPIPE. Rust ignores SIGPIPE by
-    // default, which turns every pipe consumer's early exit into a panic.
     #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
@@ -44,7 +38,6 @@ fn main() {
     std::process::exit(code as i32);
 }
 
-/// Run a command, returning the process exit code.
 fn run(cli: Cli) -> KestrelResult<u8> {
     let cfg = config::Config::load();
     let out = &cli.output;
@@ -53,7 +46,6 @@ fn run(cli: Cli) -> KestrelResult<u8> {
     match cli.command {
         Command::Status => cmd_status(out),
         Command::Top { interval } => {
-            // Blocking TUI — run inside tokio.
             let rt = tokio::runtime::Runtime::new().map_err(|e| error::KestrelError::Runtime(e.to_string()))?;
             rt.block_on(ui::run(interval.0))?;
             Ok(0)
@@ -66,8 +58,6 @@ fn run(cli: Cli) -> KestrelResult<u8> {
             cmd_fit(&model, ctx, &kv_quant, parallel, out).map(|code| code)
         }
         Command::Load { model, provider, ctx, gpu, ttl, parallel } => {
-            // `--gpu`/`--parallel` are honored by providers exposing placement
-            // flags (llama.cpp `-ngl`); Ollama auto-manages placement.
             if gpu != "auto" {
                 eprintln!(
                     "note: --gpu {gpu} has no effect on this provider ({}); placement is managed server-side",
@@ -96,8 +86,6 @@ fn run(cli: Cli) -> KestrelResult<u8> {
             Ok(0)
         }
         Command::Free { keep, force } => {
-            // `--force` accepted for CLI symmetry; eviction already honors
-            // graceful unload + --keep (see free_reclaim).
             let _ = force;
             let rt = rt()?;
             let (vram, n, elapsed) =
@@ -166,8 +154,6 @@ fn run(cli: Cli) -> KestrelResult<u8> {
             }
         }
         Command::Pull { r#ref } => {
-            // Known provider prefixes route to their adapter; ollama tags
-            // (which contain colons: `qwen2.5:0.5b`) fall through to ollama.
             const KNOWN: [&str; 6] = ["vllm", "sglang", "lmstudio", "localai", "llama_cpp", "llama-cpp"];
             let (provider, target) = if let Some(rest) = r#ref.strip_prefix("ollama:") {
                 ("ollama", rest.to_string())
@@ -183,8 +169,6 @@ fn run(cli: Cli) -> KestrelResult<u8> {
             } else {
                 ("ollama", r#ref.clone())
             };
-            // hf:<repo> rides ollama's hf.co pull support — same path the
-            // TUI Hub uses (kestrel pull hf:ggml-org/gemma-3-1b-it-GGUF).
             let tag = match provider {
                 "hf" => format!("hf.co/{target}"),
                 _ => target.clone(),
@@ -276,7 +260,7 @@ fn run(cli: Cli) -> KestrelResult<u8> {
             if !link {
                 return Ok(0);
             }
-            // SPEC §6.E: preview is the default; --yes is the confirmation.
+            // preview is the default; --yes is the confirmation.
             let effective_dry = dry_run || !yes;
             if effective_dry {
                 println!(
@@ -295,7 +279,7 @@ fn run(cli: Cli) -> KestrelResult<u8> {
             Ok(0)
         }
         Command::Rm { model, dry_run, yes } => {
-            // SPEC §6.E: preview is the default; --yes is the confirmation.
+            // preview is the default; --yes is the confirmation.
             let effective_dry = dry_run || !yes;
             let rt = rt()?;
             rt.block_on(cmd_rm(&cfg, &model, effective_dry, yes))
@@ -305,8 +289,7 @@ fn run(cli: Cli) -> KestrelResult<u8> {
             rt.block_on(cmd_ping(&cfg, provider.as_deref()))
         }
         Command::Bench { model, suite } => {
-            // `--suite` selects prompt suites; the standard suite is the only
-            // one implemented (SPEC §6.F single fixed prompt ×3 runs).
+            // one implemented single fixed prompt ×3 runs).
             let _ = suite;
             let rt = rt()?;
             rt.block_on(cmd_bench(&cfg, &model))
@@ -407,7 +390,6 @@ fn run(cli: Cli) -> KestrelResult<u8> {
         },
         #[cfg(feature = "daemon")]
         Command::DaemonRun => {
-            // Detached collector body — blocks until `daemon stop` SIGTERMs it.
             daemon::collect_loop()?;
             Ok(0)
         }
@@ -427,19 +409,12 @@ fn run(cli: Cli) -> KestrelResult<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// Command implementations (phase-1: read-only truth via provider scans)
 // ---------------------------------------------------------------------------
 
-/// Tokio runtime helper (control commands block on it; scans parallelize
-/// internally via JoinSet).
 fn rt() -> KestrelResult<tokio::runtime::Runtime> {
     tokio::runtime::Runtime::new().map_err(|e| error::KestrelError::Runtime(e.to_string()))
 }
 
-/// Parse a model file for inspect/fit/compare with human-readable failures:
-/// directories and empty/truncated files get actionable messages instead of
-/// raw io errors ("failed to fill whole buffer"). Also fills the sampled
-/// content hash (3-chunk BLAKE3) for a complete canonical id.
 fn parse_model_file(path: &std::path::Path) -> KestrelResult<model::ModelAsset> {
     if path.is_dir() {
         return Err(error::KestrelError::InvalidArgument(format!(
@@ -471,17 +446,11 @@ fn parse_model_file(path: &std::path::Path) -> KestrelResult<model::ModelAsset> 
     Ok(asset)
 }
 
-/// Scan all providers, reconcile, print snapshot in the requested mode.
-///
-/// Performance (SPEC §2 `< 50 ms` one-shot): all adapter scans run
-/// concurrently via JoinSet — total wall time is the slowest adapter, not
-/// the sum. Output order stays registry order (stable --json diffs).
+/// Performance `< 50 ms` one-shot): all adapter scans run
 async fn collect_snapshot(cfg: &config::Config) -> KestrelResult<Snapshot> {
     let t0 = std::time::Instant::now();
     let reg = providers::registry(cfg);
 
-    // Hardware telemetry runs concurrently with the provider scans (lean
-    // path: NVML+RAM only — full disk/PID attribution is `kestrel hw`'s job).
     // Failure degrades to an empty host (never crashes the snapshot).
     let hw_task = tokio::spawn(async {
         let t = std::time::Instant::now();
@@ -493,7 +462,6 @@ async fn collect_snapshot(cfg: &config::Config) -> KestrelResult<Snapshot> {
         r
     });
 
-    // One task per adapter; results land back in registry order.
     let mut set = tokio::task::JoinSet::new();
     for (idx, adapter) in reg.iter().enumerate() {
         let adapter = adapter.clone();
@@ -568,7 +536,6 @@ fn cmd_status(out: &cli::OutputOpts) -> KestrelResult<u8> {
 
     let degraded = !snap.warnings.is_empty();
     if out.compact {
-        // ● 2 loaded | 14.2/24 GB | 48 t/s | 1 warn
         let vram_total: u64 = snap.host.gpus.iter().map(|g| g.vram_total_bytes).sum();
         let vram_used: u64 = snap.host.gpus.iter().map(|g| g.vram_used_bytes).sum();
         // Idle instances can report -0.0 tok/s; never print a negative zero.
@@ -586,12 +553,10 @@ fn cmd_status(out: &cli::OutputOpts) -> KestrelResult<u8> {
         return Ok(if degraded { 3 } else { 0 });
     }
     if out.jsonl {
-        // Streaming JSON lines: the snapshot envelope is one record.
         println!("{}", serde_json::to_string(&snap)?);
         return Ok(if degraded { 3 } else { 0 });
     }
     if out.csv {
-        // (section, key, value) summary rows.
         println!("section,key,value");
         println!("host,os,{}", snap.host.os);
         for g in &snap.host.gpus {
@@ -627,7 +592,6 @@ fn cmd_ls(
     let models = apply_ls_filters(&snap.models, &snap.loaded, filters);
     if out.json_mode() {
         if out.jsonl {
-            // One model record per line (streaming).
             for m in &models {
                 println!("{}", serde_json::to_string(m)?);
             }
@@ -677,9 +641,7 @@ fn cmd_ls(
     Ok(0)
 }
 
-/// `ls` multi-facet filtering (SPEC §6.A). Pragmatic subset: every flag with a
-/// clear disk/live meaning; unknown values exclude rather than error (ls is a
-/// filter, not a validator).
+/// `ls` multi-facet filtering. Pragmatic subset: every flag with a
 fn apply_ls_filters(
     models: &[model::ModelAsset],
     loaded: &[model::LoadedInstance],
@@ -775,9 +737,6 @@ fn apply_ls_filters(
         .cloned()
         .collect();
 
-    // `--unique` (default) collapses shared assets across provider refs.
-    // `:unknown` ids are not content-derived — two distinct files can carry
-    // the same one (observed: both Ternary-Bonsai Q2_0 GGUFs collapsed to a
     // single row), so they are never deduped here.
     if !filters.all_refs {
         let mut seen = std::collections::HashSet::new();
@@ -872,15 +831,11 @@ fn cmd_fit(model: &str, ctx: Option<u64>, kv: &str, parallel: u32, out: &cli::Ou
         ));
     }
     let path = std::path::Path::new(model);
-    // Paths are parsed from disk; anything else resolves through the
-    // provider inventory (ollama tags/names, HF-cache repos, raw dirs).
     let asset = if path.is_file() {
         parse_model_file(path)?
     } else {
         let cfg = config::Config::load();
         let rt = rt()?;
-        // 1) installed inventory (ollama tags, HF-cache repos, raw dirs);
-        // 2) Hub catalogs — score not-yet-pulled models from registry data.
         match rt.block_on(ops::hub::resolve_by_name(&cfg, model))? {
             Some(a) => a,
             None => match rt.block_on(ops::hub::resolve_remote(model)) {
@@ -904,14 +859,13 @@ fn cmd_fit(model: &str, ctx: Option<u64>, kv: &str, parallel: u32, out: &cli::Ou
             report.total_estimate_bytes as f64 / 1e9,
             report.kv_cache_bytes as f64 / 1e9);
     }
-    // 5 = insufficient memory per SPEC exit codes
+    // 5 = insufficient memory (exit-code contract)
     Ok(match report.verdict {
         hw::fit::FitVerdict::OomRisk => 5,
         _ => 0,
     })
 }
 
-/// `hub search` / `hub tags` — the TUI Hub's browse + tag cards, on the CLI.
 async fn cmd_hub(out: &cli::OutputOpts, action: cli::HubAction) -> KestrelResult<u8> {
     use ops::hub::{self, Source};
     let parse_source = |s: &str| -> KestrelResult<Option<Source>> {
@@ -935,7 +889,6 @@ async fn cmd_hub(out: &cli::OutputOpts, action: cli::HubAction) -> KestrelResult
             let catalog = match src {
                 Some(s) => hub::search_cached(&query, s).await?,
                 None => {
-                    // Both sources, ollama first (matches the TUI's all-tab).
                     let mut merged = hub::search_cached(&query, Source::Ollama).await?;
                     if let Ok(hf) = hub::search_cached(&query, Source::HuggingFace).await {
                         merged.entries.extend(hf.entries);
@@ -1035,9 +988,6 @@ async fn cmd_hub(out: &cli::OutputOpts, action: cli::HubAction) -> KestrelResult
     }
 }
 
-/// `suggest` — the TUI Hub's For-You tab: catalog candidates scored against
-/// this machine (est tok/s, % VRAM, FIT, SCORE). Offline-first: falls back to
-/// the curated catalog when the registries are unreachable.
 async fn cmd_suggest(out: &cli::OutputOpts, limit: usize) -> KestrelResult<u8> {
     let host = hw::collector().collect_lean().await?.host;
     let entries = ops::hub::curated_catalog().entries;
@@ -1111,13 +1061,11 @@ fn cmd_doctor(out: &cli::OutputOpts) -> KestrelResult<u8> {
             println!("  [{tag}] {:<20} {}", c.name, c.detail);
         }
     }
-    // SPEC §6.H: 3 = warnings/degraded; a hard Fail is a runtime error (1).
+    // 3 = warnings/degraded; a hard Fail is a runtime error (1).
     let fails = report.checks.iter().filter(|c| c.status == ops::doctor::CheckStatus::Fail).count();
     Ok(if fails > 0 { 1 } else if report.warnings > 0 { 3 } else { 0 })
 }
 
-/// `rm <model> [--dry-run] [--yes]` — safe delete with real reclaimed bytes
-/// (shared blobs subtracted; managed stores refused at the storage layer).
 async fn cmd_rm(
     cfg: &config::Config,
     model: &str,
@@ -1149,7 +1097,6 @@ async fn cmd_rm(
         )));
     }
 
-    // Real reclaimed = apparent size minus bytes shared with surviving assets.
     let other_hashes: std::collections::HashSet<&str> = others
         .iter()
         .filter_map(|a| a.content_hash.as_deref())
@@ -1190,9 +1137,6 @@ async fn cmd_rm(
                     "rm in a non-interactive shell requires --yes".into(),
                 ));
             }
-            // Provider-level delete first (ollama manifest removal releases the
-            // tag's tracked size for the store's GC; blobs shared with kept
-            // tags are retained by design).
             let mut reclaimed = ops::storage::delete_paths(&a.storage_paths, &managed);
             for r in &a.provider_refs {
                 if r.kind == model::ProviderKind::Ollama {
@@ -1215,7 +1159,7 @@ async fn cmd_rm(
     Ok(0)
 }
 
-/// `ping [provider]` — parallel liveness matrix (SPEC §6.F).
+/// `ping [provider]` — parallel liveness matrix.
 async fn cmd_ping(cfg: &config::Config, provider: Option<&str>) -> KestrelResult<u8> {
     let (providers, loaded) = ops::doctor::ping_scan(cfg).await?;
     let rows: Vec<_> = providers
@@ -1251,7 +1195,7 @@ async fn cmd_ping(cfg: &config::Config, provider: Option<&str>) -> KestrelResult
             model::ProviderStatus::Unreachable | model::ProviderStatus::AuthRequired
         )
     });
-    // SPEC §6.H: 0 ok · 4 all unreachable/auth · 3 degraded mix.
+    // 0 ok · 4 all unreachable/auth · 3 degraded mix.
     Ok(if all_down {
         4
     } else if rows.iter().any(|p| p.status != model::ProviderStatus::Running) {
@@ -1261,11 +1205,7 @@ async fn cmd_ping(cfg: &config::Config, provider: Option<&str>) -> KestrelResult
     })
 }
 
-/// `bench <model>` — resolve a live endpoint, run the 3-pass suite, save the
-/// baseline for `compare`.
 async fn cmd_bench(cfg: &config::Config, model: &str) -> KestrelResult<u8> {
-    // Endpoint + model id resolution: prefer instance endpoints; fall back to
-    // the provider base URL (Ollama instances carry no per-instance endpoint).
     for adapter in providers::registry(cfg) {
         let scan = match adapter.scan().await {
             Ok(s) => s,
@@ -1310,14 +1250,13 @@ async fn cmd_bench(cfg: &config::Config, model: &str) -> KestrelResult<u8> {
     )))
 }
 
-/// `compare <m1> <m2> …` — metadata + saved baseline matrix (SPEC §6.F).
+/// `compare <m1> <m2> …` — metadata + saved baseline matrix.
 async fn cmd_compare(cfg: &config::Config, models: &[String]) -> KestrelResult<u8> {
     println!(
         "{:<28} {:>10} {:<9} {:>8} {:>10} {:>10} {:>10}",
         "MODEL", "SIZE", "QUANT", "CTX", "TTFT ms", "TOK/S", "P95"
     );
     for m in models {
-        // Resolve metadata from a file path OR provider disk truth.
         let path = std::path::Path::new(m);
         let mut meta: Option<(u64, Option<String>, Option<u64>)> = None;
         if path.exists() {
@@ -1389,8 +1328,6 @@ fn truncate(s: &str, n: usize) -> String {
     }
 }
 
-/// Longest mount-point prefix for a path, from /proc/mounts (`ls --group-by
-/// drive`). Unresolvable paths (no storage path, non-unix) group as `n/a`.
 #[cfg(unix)]
 fn drive_of(path: Option<&std::path::Path>) -> String {
     use std::collections::BTreeMap;
@@ -1409,7 +1346,6 @@ fn drive_of(path: Option<&std::path::Path>) -> String {
         map
     });
     let Some(path) = path else { return "n/a".into() };
-    // Exact device identity first (dev_t of the nearest existing ancestor).
     let mut cur = Some(path);
     let target_dev = loop {
         match cur {
@@ -1420,7 +1356,7 @@ fn drive_of(path: Option<&std::path::Path>) -> String {
             None => return "n/a".into(),
         }
     };
-    let mut best: Option<(&String, bool, usize)> = None; // (mount, dev-match, len)
+    let mut best: Option<(&String, bool, usize)> = None;
     for (mnt, (dev, _)) in mounts {
         if !path.starts_with(mnt) {
             continue;

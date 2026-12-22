@@ -1,9 +1,4 @@
-//! Doctor — read-only security & hygiene audit; drives `kestrel doctor` AND
-//! `kestrel ping` (`SPEC.md` §6.F).
-//!
-//! Every check is a small pure fn over injected data (tables, counts, flags)
-//! so it is unit-testable without touching the environment; `run()` performs
-//! the actual env/process/disk reads and feeds the check functions.
+//! Health audit: drivers, env conflicts, integrity, security exposure, provider liveness.
 
 use crate::config::Config;
 use crate::error::{KestrelError, KestrelResult};
@@ -34,11 +29,8 @@ pub struct DoctorReport {
 }
 
 // ---------------------------------------------------------------------------
-// Testable check cores (no env / fs reads inside)
 // ---------------------------------------------------------------------------
 
-/// (a) Env-var conflicts: HF_HUB_CACHE vs HUGGINGFACE_HUB_CACHE both set and
-/// differing (precedence conflict), or OLLAMA_MODELS pointing at a missing dir.
 fn check_env_pair(vars: &[(String, Option<String>)]) -> Check {
     let get = |name: &str| -> Option<&String> {
         vars.iter()
@@ -75,7 +67,6 @@ fn check_env_pair(vars: &[(String, Option<String>)]) -> Check {
     }
 }
 
-/// (b) Disk headroom against `alerts.disk_free_min_gb`.
 fn check_disk_headroom(free_gb: u64, min_gb: u64) -> Check {
     if free_gb < min_gb {
         Check {
@@ -92,8 +83,6 @@ fn check_disk_headroom(free_gb: u64, min_gb: u64) -> Check {
     }
 }
 
-/// (c) Network exposure: `0.0.0.0` without auth is a hard Fail; with auth a
-/// Warn (still exposed); anything else Ok.
 fn check_bind_exposure(bind: Option<&str>, auth: Option<bool>) -> Check {
     match bind {
         Some("0.0.0.0") | Some("::") => {
@@ -119,7 +108,6 @@ fn check_bind_exposure(bind: Option<&str>, auth: Option<bool>) -> Check {
     }
 }
 
-/// (d) Stale PID: a LoadedInstance PID that no longer exists.
 fn check_stale_pid(pid: u32, proc_exists: bool) -> Check {
     if proc_exists {
         Check {
@@ -136,7 +124,6 @@ fn check_stale_pid(pid: u32, proc_exists: bool) -> Check {
     }
 }
 
-/// (e) Broken symlinks inside the HF hub cache.
 fn check_broken_symlinks(count: usize) -> Check {
     if count > 0 {
         Check {
@@ -153,26 +140,23 @@ fn check_broken_symlinks(count: usize) -> Check {
     }
 }
 
-/// Linux-only /proc probe (kept tiny; injected for tests via `check_stale_pid`).
 #[cfg(target_os = "linux")]
 fn pid_exists(pid: u32) -> bool {
     std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
 #[cfg(not(target_os = "linux"))]
 fn pid_exists(_pid: u32) -> bool {
-    true // no /proc; assume alive rather than false-alarm
+    true
 }
 
 // ---------------------------------------------------------------------------
-// HF cache symlink audit
 // ---------------------------------------------------------------------------
 
-/// Count symlinks under the HF hub cache whose target does not resolve.
 fn broken_symlinks_in_hf_cache() -> Option<usize> {
     let home = std::env::var("HOME").ok().filter(|h| !h.is_empty())?;
     let root: PathBuf = PathBuf::from(home).join(".cache/huggingface/hub");
     if !root.is_dir() {
-        return None; // no cache root → nothing to audit
+        return None;
     }
     let mut broken = 0usize;
     for entry in walkdir::WalkDir::new(&root)
@@ -181,7 +165,6 @@ fn broken_symlinks_in_hf_cache() -> Option<usize> {
         .filter_map(Result::ok)
     {
         if entry.file_type().is_symlink() {
-            // metadata() follows the link: Err ⇒ dangling.
             if std::fs::metadata(entry.path()).is_err() {
                 broken += 1;
             }
@@ -191,7 +174,6 @@ fn broken_symlinks_in_hf_cache() -> Option<usize> {
 }
 
 // ---------------------------------------------------------------------------
-// run()
 // ---------------------------------------------------------------------------
 
 pub fn run() -> KestrelResult<DoctorReport> {
@@ -200,7 +182,6 @@ pub fn run() -> KestrelResult<DoctorReport> {
     rt.block_on(async {
         let mut checks: Vec<Check> = Vec::new();
 
-        // (a) environment
         let vars = vec![
             ("HF_HUB_CACHE".to_string(), std::env::var("HF_HUB_CACHE").ok()),
             (
@@ -211,7 +192,6 @@ pub fn run() -> KestrelResult<DoctorReport> {
         ];
         checks.push(check_env_pair(&vars));
 
-        // (b) disk headroom — max free space across mounted disks
         let disks = sysinfo::Disks::new_with_refreshed_list();
         let free_gb = disks
             .list()
@@ -221,7 +201,6 @@ pub fn run() -> KestrelResult<DoctorReport> {
             .unwrap_or(0);
         checks.push(check_disk_headroom(free_gb, cfg.alerts.disk_free_min_gb));
 
-        // Providers: liveness + bind/auth exposure + stale instance PIDs.
         let mut providers: Vec<Provider> = Vec::new();
         let mut loaded: Vec<LoadedInstance> = Vec::new();
         for adapter in registry(&cfg) {
@@ -244,7 +223,6 @@ pub fn run() -> KestrelResult<DoctorReport> {
             }
         }
 
-        // (e) broken symlinks in the HF cache
         if let Some(count) = broken_symlinks_in_hf_cache() {
             checks.push(check_broken_symlinks(count));
         }
@@ -269,12 +247,9 @@ pub fn run() -> KestrelResult<DoctorReport> {
 }
 
 // ---------------------------------------------------------------------------
-// ping — parallel liveness matrix (SPEC §6.F)
+// ping — parallel liveness matrix
 // ---------------------------------------------------------------------------
 
-/// Scan providers for `kestrel ping`: provider status + per-instance states.
-/// Distinguishing refused/loading/auth/ready/busy comes from the adapter
-/// contract: Unreachable = refused, AuthRequired = 401, Loading = 503/zero-VRAM.
 pub async fn ping_scan(cfg: &Config) -> KestrelResult<(Vec<Provider>, Vec<LoadedInstance>)> {
     let mut providers = Vec::new();
     let mut loaded = Vec::new();
@@ -286,7 +261,6 @@ pub async fn ping_scan(cfg: &Config) -> KestrelResult<(Vec<Provider>, Vec<Loaded
                 }
                 loaded.extend(scan.loaded);
             }
-            // A failing adapter IS a ping data point (unreachable), not an error.
             Err(_) => continue,
         }
     }
@@ -294,7 +268,6 @@ pub async fn ping_scan(cfg: &Config) -> KestrelResult<(Vec<Provider>, Vec<Loaded
 }
 
 // ---------------------------------------------------------------------------
-// Tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -355,7 +328,6 @@ mod tests {
 
     #[test]
     fn bind_exposure_all_branches() {
-        // unauthenticated 0.0.0.0 → Fail
         assert_eq!(
             check_bind_exposure(Some("0.0.0.0"), None).status,
             CheckStatus::Fail
@@ -364,18 +336,15 @@ mod tests {
             check_bind_exposure(Some("0.0.0.0"), Some(false)).status,
             CheckStatus::Fail
         );
-        // 0.0.0.0 with auth → Warn
         assert_eq!(
             check_bind_exposure(Some("0.0.0.0"), Some(true)).status,
             CheckStatus::Warn
         );
-        // loopback → Ok regardless of auth
         assert_eq!(
             check_bind_exposure(Some("127.0.0.1"), Some(false)).status,
             CheckStatus::Ok
         );
         assert_eq!(check_bind_exposure(None, None).status, CheckStatus::Ok);
-        // message contract
         let c = check_bind_exposure(Some("0.0.0.0"), None);
         assert!(c.detail.contains("unauthenticated 0.0.0.0 listener"));
     }

@@ -1,8 +1,4 @@
-//! Snippet — ready-to-export env vars and curl/Python snippets for a live
-//! endpoint (`SPEC.md` §6.G `env` / `snippet`).
-//!
-//! Secret hygiene: API keys are referenced by env-var *name* only — never
-//! printed, never embedded in a snippet.
+//! Ready-to-export env vars and curl/Python snippets for a model's live endpoint.
 
 use crate::config::Config;
 use crate::error::{KestrelError, KestrelResult};
@@ -13,17 +9,12 @@ use crate::providers::registry;
 #[derive(Debug, Default, serde::Serialize)]
 pub struct SnippetReport {
     pub summary: String,
-    /// `env` / `curl` / `python` → rendered snippet.
     pub fields: std::collections::BTreeMap<String, String>,
 }
 
 // ---------------------------------------------------------------------------
-// Endpoint helpers
 // ---------------------------------------------------------------------------
 
-/// Strip a trailing `/v1` (and trailing slashes) so `{base}/v1/...` paths can
-/// be built without doubling. `"http://h:11434/v1/"` → `"http://h:11434"`;
-/// already-bare endpoints are returned unchanged.
 pub fn derive_base(endpoint: &str) -> String {
     let mut s = endpoint.trim().trim_end_matches('/').to_string();
     if s.ends_with("/v1") {
@@ -34,10 +25,8 @@ pub fn derive_base(endpoint: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Snippet builders
 // ---------------------------------------------------------------------------
 
-/// Shell exports: OPENAI_BASE_URL (with `/v1`), MODEL_ID, and a key note that
 /// never contains key material.
 pub fn env_exports(endpoint: &str, model_id: &str) -> String {
     format!(
@@ -47,7 +36,6 @@ pub fn env_exports(endpoint: &str, model_id: &str) -> String {
     )
 }
 
-/// Streaming curl one-liner against the OpenAI dialect.
 pub fn curl_snippet(endpoint: &str, model_id: &str) -> String {
     format!(
         "curl -N -s -X POST {}/v1/chat/completions -H 'Content-Type: application/json' -d '{{\"model\":\"{}\",\"stream\":true,\"messages\":[{{\"role\":\"user\",\"content\":\"Hello\"}}]}}'",
@@ -56,7 +44,6 @@ pub fn curl_snippet(endpoint: &str, model_id: &str) -> String {
     )
 }
 
-/// Python (openai >= 1.x) streaming example; key read from the environment.
 pub fn python_snippet(endpoint: &str, model_id: &str) -> String {
     format!(
         "import os\nfrom openai import OpenAI\n\nclient = OpenAI(\n    base_url=\"{}/v1\",\n    api_key=os.environ[\"OPENAI_API_KEY\"],\n)\n\nstream = client.chat.completions.create(\n    model=\"{}\",\n    messages=[{{\"role\": \"user\", \"content\": \"Hello\"}}],\n    stream=True,\n)\nfor chunk in stream:\n    delta = chunk.choices[0].delta\n    if delta.content:\n        print(delta.content, end=\"\", flush=True)",
@@ -65,8 +52,6 @@ pub fn python_snippet(endpoint: &str, model_id: &str) -> String {
     )
 }
 
-/// Extract a provider-usable model id from a LoadedInstance: Ollama instances
-/// carry `ollama:<tag>#<hash>` — the tag is what /v1 endpoints accept.
 fn usable_model_id(instance: &crate::model::LoadedInstance) -> String {
     let id = &instance.instance_id;
     if let Some(rest) = id.strip_prefix("ollama:") {
@@ -81,8 +66,6 @@ fn usable_model_id(instance: &crate::model::LoadedInstance) -> String {
         .unwrap_or_else(|| id.clone())
 }
 
-/// Does this instance look like it serves `model`? (Substring match across
-/// instance id, linked asset id, and endpoint URL.)
 fn instance_matches(instance: &crate::model::LoadedInstance, model: &str) -> bool {
     let m = model.to_lowercase();
     instance.instance_id.to_lowercase().contains(&m)
@@ -96,8 +79,6 @@ fn instance_matches(instance: &crate::model::LoadedInstance, model: &str) -> boo
             .is_some_and(|e| e.to_lowercase().contains(&m))
 }
 
-/// `env <model>` / `snippet <model>`: find a Ready instance matching `model`
-/// and render all three snippets against its real endpoint + usable model id.
 pub async fn for_model(cfg: &Config, model: &str) -> KestrelResult<SnippetReport> {
     for adapter in registry(cfg) {
         let scan = match adapter.scan().await {
@@ -125,8 +106,6 @@ pub async fn for_model(cfg: &Config, model: &str) -> KestrelResult<SnippetReport
             fields,
         });
     }
-    // Not loaded anywhere: an installed ollama tag is still servable — the
-    // server loads it on the first request. Render against the base URL.
     for adapter in registry(cfg) {
         let scan = match adapter.scan().await {
             Ok(s) => s,
@@ -168,7 +147,6 @@ pub async fn for_model(cfg: &Config, model: &str) -> KestrelResult<SnippetReport
 }
 
 // ---------------------------------------------------------------------------
-// run()
 // ---------------------------------------------------------------------------
 
 pub fn run() -> KestrelResult<SnippetReport> {
@@ -210,7 +188,6 @@ pub fn run() -> KestrelResult<SnippetReport> {
 }
 
 // ---------------------------------------------------------------------------
-// Tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]

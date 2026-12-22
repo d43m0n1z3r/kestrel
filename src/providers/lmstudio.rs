@@ -1,9 +1,4 @@
-//! LM Studio adapter — `SPEC.md` §5.
-//!
-//! Live: native v1 `/api/v1/models`, fallback v0 `/api/v0/models` (richer
-//! quantization/state/TTFT/tok/s fields), on `:1234`.
-//! Disk: `~/.lmstudio/models` (+ legacy `~/.cache/lm-studio/models`) with
-//! `publisher/model-dir/file.gguf` layout.
+//! LM Studio adapter
 
 use crate::config::Config;
 use crate::error::KestrelResult;
@@ -57,7 +52,7 @@ impl LmStudioAdapter {
     }
 
     async fn scan_live(&self, client: &reqwest::Client) -> (Option<Provider>, Vec<LoadedInstance>) {
-        // Native v1 first; fall back to v0 (SPEC §5).
+        // Native v1 first; fall back to v0.
         let v1 = client
             .get(format!("{}/api/v1/models", self.host))
             .send()
@@ -100,7 +95,6 @@ impl LmStudioAdapter {
             );
         };
 
-        // v0 payload: {"data":[{"id","object","publisher","arch","quantization","state",...}]}
         let (instances, version) = if let Some(resp) = v0 {
             let json: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
             let version = json
@@ -151,7 +145,6 @@ impl LmStudioAdapter {
                 .collect();
             (instances, version)
         } else {
-            // v1: {"object":"list","data":[{"id":...,"object":"model"}]}
             let json: serde_json::Value = v1.unwrap().json().await.unwrap_or(serde_json::Value::Null);
             let models = json.get("data").and_then(|d| d.as_array()).cloned().unwrap_or_default();
             let instances = models
@@ -205,7 +198,6 @@ impl LmStudioAdapter {
         (Some(provider), instances)
     }
 
-    /// Disk scan: `dir/publisher/model-dir/file.{gguf,safetensors}`.
     fn scan_disk(&self) -> Vec<ModelAsset> {
         let mut out = Vec::new();
         for dir in &self.disk_dirs {
@@ -259,7 +251,6 @@ impl LmStudioAdapter {
     }
 }
 
-/// Expand a leading `~/` to the user's home directory.
 pub(crate) fn expand_tilde(p: &str) -> PathBuf {
     if let Some(rest) = p.strip_prefix("~/") {
         if let Ok(home) = std::env::var("HOME") {
@@ -291,8 +282,6 @@ impl ProviderAdapter for LmStudioAdapter {
     }
 }
 
-/// Parse a synthetic v0 models response → (id, quantization, state) tuples.
-/// Exposed for unit tests and potential reuse.
 pub fn parse_v0_models(
     json: &str,
 ) -> Vec<(String, Option<String>, Option<String>)> {

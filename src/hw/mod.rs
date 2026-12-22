@@ -1,5 +1,4 @@
-//! Hardware telemetry — `HardwareCollector` trait + platform dispatch
-//! (`SPEC.md` §6.C). Linux primary; macOS/Windows compile-safe.
+//! Hardware telemetry: collector trait, platform dispatch, gauges data, PID attribution.
 
 pub mod fit;
 #[cfg(target_os = "linux")]
@@ -13,23 +12,17 @@ use crate::error::KestrelResult;
 use crate::model::{Gpu, HostInfo};
 use std::collections::BTreeMap;
 
-/// Per-process memory attribution used to map VRAM/RSS to `LoadedInstance` PIDs.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct PidMemory {
-    /// pid -> RSS bytes
     pub rss: BTreeMap<u32, u64>,
-    /// pid -> per-GPU VRAM bytes (gpu index -> bytes)
     pub vram: BTreeMap<u32, BTreeMap<u32, u64>>,
 }
 
-/// Snapshot everything needed by `kestrel hw` and the TUI header bar.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct HardwareSnapshot {
     pub host: HostInfo,
-    /// GPU memory held by processes kestrel cannot map to any LoadedInstance.
     pub unattributed_vram_bytes: u64,
     pub pid_memory: PidMemory,
-    /// mount point -> free bytes
     pub disk_free: BTreeMap<String, u64>,
 }
 
@@ -37,15 +30,11 @@ pub struct HardwareSnapshot {
 pub trait HardwareCollector: Send + Sync {
     async fn collect(&self) -> KestrelResult<HardwareSnapshot>;
 
-    /// Fast path for `status` / `ls` / `providers` / TUI ticks: skip the
-    /// expensive extras (mount statvfs, per-PID RSS walks). Default = full
-    /// collect; Linux overrides it.
     async fn collect_lean(&self) -> KestrelResult<HardwareSnapshot> {
         self.collect().await
     }
 }
 
-/// Platform-appropriate collector (NVML is runtime-loaded: missing drivers
 /// degrade to CPU/RAM/disk telemetry, never crash startup).
 pub fn collector() -> Box<dyn HardwareCollector> {
     #[cfg(target_os = "linux")]
@@ -77,8 +66,6 @@ impl HardwareCollector for NullCollector {
     }
 }
 
-/// Per-GPU VRAM held by one PID: `Vec<(gpu_index, bytes)>`.
-/// Empty vec when no NVIDIA driver — callers degrade gracefully.
 pub fn pid_vram_totals_for(pid: u32) -> Vec<(u32, u64)> {
     #[cfg(target_os = "linux")]
     {
@@ -94,8 +81,6 @@ pub fn pid_vram_totals_for(pid: u32) -> Vec<(u32, u64)> {
     }
 }
 
-/// Cross-platform per-PID total VRAM (bytes summed across all GPUs).
-/// Empty map when no NVIDIA driver — callers degrade gracefully.
 pub fn pid_vram_totals() -> std::collections::BTreeMap<u32, u64> {
     #[cfg(target_os = "linux")]
     {
@@ -112,7 +97,6 @@ pub fn pid_vram_totals() -> std::collections::BTreeMap<u32, u64> {
     }
 }
 
-/// Shared helper: collect system RAM via sysinfo (all platforms).
 pub fn ram_snapshot() -> (u64, u64) {
     use sysinfo::System;
     let mut sys = System::new();
@@ -120,11 +104,6 @@ pub fn ram_snapshot() -> (u64, u64) {
     (sys.used_memory(), sys.total_memory())
 }
 
-/// Shared helper: whole-system CPU utilization (0..=100).
-///
-/// sysinfo needs two refreshes spread over time for a real delta; a
-/// process-global `System` accumulates that between calls, so the first
-/// reading is 0 and subsequent ticks converge on the true value.
 pub fn cpu_usage() -> f32 {
     use std::sync::Mutex;
     static SYS: Mutex<Option<sysinfo::System>> = Mutex::new(None);
@@ -135,7 +114,6 @@ pub fn cpu_usage() -> f32 {
 }
 
 /// CPU model name (e.g. `AMD Ryzen 9 7945HX`), cached — it never changes at
-/// runtime. Empty string when undetectable.
 pub fn cpu_model() -> String {
     use std::sync::Mutex;
     static MODEL: Mutex<Option<String>> = Mutex::new(None);
@@ -148,7 +126,6 @@ pub fn cpu_model() -> String {
     model
 }
 
-/// OS name, hostname, kernel release — via sysinfo (cross-platform), cached.
 pub fn system_identity() -> (String, String, String) {
     use std::sync::Mutex;
     static ID: Mutex<Option<(String, String, String)>> = Mutex::new(None);
@@ -167,9 +144,7 @@ pub fn system_identity() -> (String, String, String) {
     id
 }
 
-/// Root filesystem (used, total), cached 10 s — the sysinfo disk sweep is
 /// the dominant latency on FUSE/NTFS mounts and must not ride the 1 s TUI
-/// tick. `None` when no root mount is found.
 pub fn root_disk_cached() -> Option<(u64, u64)> {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
@@ -198,8 +173,6 @@ pub fn root_disk_cached() -> Option<(u64, u64)> {
 
 fn detect_cpu_model() -> String {    #[cfg(target_os = "linux")]
     {
-        // /proc/cpuinfo is the cheapest source (one tiny read, no full
-        // sysinfo refresh on the TUI's hot path).
         if let Ok(info) = std::fs::read_to_string("/proc/cpuinfo") {
             for line in info.lines() {
                 if line.starts_with("model name") {
@@ -213,7 +186,6 @@ fn detect_cpu_model() -> String {    #[cfg(target_os = "linux")]
             }
         }
     }
-    // sysinfo fallback (macOS / Windows / unusual Linux).
     let mut sys = sysinfo::System::new();
     sys.refresh_cpu_all();
     sys.cpus()
@@ -222,11 +194,6 @@ fn detect_cpu_model() -> String {    #[cfg(target_os = "linux")]
         .unwrap_or_default()
 }
 
-/// Shared helper: NVML optional init → GPUs (empty vec when no NVIDIA driver).
-///
-/// The NVML handle is cached process-wide (`Mutex<Option<Nvml>>`): init costs
-/// ~20 ms per call, which at a 1 s TUI tick is 2% CPU by itself. First call
-/// initializes; later calls reuse. Missing drivers = `None` forever.
 fn with_nvml<T>(f: impl FnOnce(&nvml_wrapper::Nvml) -> Option<T>) -> Option<T> {
     use std::sync::Mutex;
     static NVML: Mutex<Option<Result<nvml_wrapper::Nvml, ()>>> = Mutex::new(None);
@@ -248,8 +215,6 @@ pub fn nvml_gpus() -> Vec<Gpu> {
     nvml_gpus_impl(true)
 }
 
-/// Lean variant: name + memory only (skips temperature/power NVML round-trips).
-/// Used by the fast `collect_lean` path (status/ls/TUI ticks).
 pub fn nvml_gpus_lean() -> Vec<Gpu> {
     nvml_gpus_impl(false)
 }

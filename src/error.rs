@@ -1,7 +1,4 @@
-//! Typed errors mapped to deterministic exit codes — `SPEC.md` §6.H.
-//!
-//! 0 = OK · 1 = runtime error · 2 = invalid CLI arguments
-//! 3 = warnings/degraded · 4 = provider unreachable · 5 = insufficient memory
+//! Typed errors mapped to deterministic exit codes
 
 use thiserror::Error;
 
@@ -42,7 +39,6 @@ pub enum KestrelError {
 }
 
 impl KestrelError {
-    /// Deterministic process exit code for this error.
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Runtime(_) => 1,
@@ -50,8 +46,7 @@ impl KestrelError {
             Self::Degraded(_) => 3,
             Self::ProviderUnreachable(_) => 4,
             Self::InsufficientMemory(_) => 5,
-            // Unsupported verbs and parse/config problems are runtime errors (1),
-            // matching "clear message instead of failing silently" (SPEC §5).
+            // matching "clear message instead of failing silently".
             Self::UnsupportedByProvider(_) | Self::Parse(_) | Self::Config(_) => 1,
             Self::Io(_) | Self::Http(_) | Self::Json(_) => 1,
         }

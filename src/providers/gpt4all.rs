@@ -1,10 +1,4 @@
-//! GPT4All app-data scan — adapter implementing `ProviderAdapter`.
-//!
-//! Disk: `~/.local/share/nomic.ai/GPT4All` (Linux),
-//! `~/Library/Application Support/nomic.ai/GPT4All` (macOS),
-//! `%LOCALAPPDATA%\nomic.ai\GPT4All` (Windows) — see `candidate_dirs`.
-//! Live: LocalAPI server on `:4891` **only if** `[providers.gpt4all] host`
-//! is configured.
+//! GPT4All adapter: local server probe + app-data model directory scan.
 
 use crate::config::Config;
 use crate::error::KestrelResult;
@@ -20,7 +14,6 @@ const MAX_FILES: usize = 2000;
 
 #[derive(Debug, Clone)]
 pub struct Gpt4allAdapter {
-    /// Optional LocalAPI endpoint (`[providers.gpt4all] host`).
     host: Option<String>,
 }
 
@@ -36,12 +29,10 @@ impl Gpt4allAdapter {
     }
 }
 
-/// OS-specific GPT4All app-data candidate dirs (SPEC §5). Returns plausible,
-/// non-empty paths for the current target OS — they may not exist on disk.
+/// OS-specific GPT4All app-data candidate dirs. Returns plausible,
 pub fn candidate_dirs() -> Vec<PathBuf> {
     let mut out = Vec::new();
     if cfg!(target_os = "windows") {
-        // %LOCALAPPDATA%\nomic.ai\GPT4All, with a USERPROFILE-derived fallback.
         if let Ok(la) = std::env::var("LOCALAPPDATA") {
             if !la.is_empty() {
                 out.push(Path::new(&la).join("nomic.ai").join("GPT4All"));
@@ -68,7 +59,6 @@ pub fn candidate_dirs() -> Vec<PathBuf> {
             );
         }
     } else {
-        // Linux (and other unix): XDG data home override, then ~/.local/share.
         if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
             if !xdg.is_empty() {
                 out.push(Path::new(&xdg).join("nomic.ai").join("GPT4All"));
@@ -111,7 +101,6 @@ impl ProviderAdapter for Gpt4allAdapter {
     }
 
     async fn scan(&self) -> KestrelResult<ProviderScan> {
-        // Disk truth across all candidate dirs that exist.
         let mut assets = Vec::new();
         let mut budget = MAX_FILES;
         let mut any_dir = false;
@@ -122,7 +111,6 @@ impl ProviderAdapter for Gpt4allAdapter {
             }
         }
 
-        // No HTTP unless a host was configured.
         let Some(host) = self.host.clone() else {
             if !any_dir {
                 return Ok(ProviderScan::default());
@@ -134,7 +122,6 @@ impl ProviderAdapter for Gpt4allAdapter {
             });
         };
 
-        // Configured LocalAPI server (default :4891 when the user just sets a port).
         let base = if host.contains("://") {
             host.trim_end_matches('/').to_string()
         } else {
@@ -245,7 +232,6 @@ host = "http://127.0.0.1:4891"
 
     #[test]
     fn bare_host_gets_a_scheme() {
-        // The adapter accepts "127.0.0.1:4891" (no scheme) and prefixes http://.
         let host = "127.0.0.1:4891";
         let base = if host.contains("://") {
             host.to_string()
@@ -268,7 +254,6 @@ host = "http://127.0.0.1:4891"
     #[test]
     fn scan_is_safe_when_no_dirs_exist() {
         // candidate_dirs rarely exist in CI; scan must not crash and may yield
-        // either an empty scan or a disk provider row.
         let a = Gpt4allAdapter::new(&Config::default());
         let scan = tokio::runtime::Runtime::new().unwrap().block_on(a.scan());
         assert!(scan.is_ok());

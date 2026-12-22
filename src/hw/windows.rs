@@ -1,12 +1,4 @@
-//! Windows hardware collector — `SPEC.md` §6.C.
-//!
-//! Shape mirrors the Linux collector, minus `/proc`: NVML GPUs + per-PID VRAM,
-//! sysinfo RAM/Disks, sysinfo process table for RSS. Under WDDM, NVML reports
-//! `UsedGpuMemory::Unavailable` for process memory (the Windows KMD owns the
-//! framebuffer), so per-PID VRAM attribution is best-effort.
-//!
-//! TODO(phase-2+): Win32 process/socket attribution, pagefile-backed commit
-//! charge telemetry.
+//! Windows hardware collector
 use crate::error::KestrelResult;
 use crate::hw::{cpu_usage, nvml_gpus, ram_snapshot, HardwareCollector, HardwareSnapshot, PidMemory};
 use crate::model::HostInfo;
@@ -61,7 +53,6 @@ impl HardwareCollector for WindowsCollector {
     }
 }
 
-/// GPU memory held by processes kestrel cannot map to a known instance.
 /// Saturating on both sides — a stale NVML sample must never underflow.
 fn unattributed_vram(
     gpus: &[crate::model::Gpu],
@@ -77,8 +68,6 @@ fn unattributed_vram(
         .sum()
 }
 
-/// Per-PID, per-GPU VRAM from NVML compute process tables. Empty when no
-/// NVIDIA driver is present; WDDM `Unavailable` entries are skipped.
 fn nvml_pid_vram() -> BTreeMap<u32, BTreeMap<u32, u64>> {
     use nvml_wrapper::enums::device::UsedGpuMemory;
     let mut out: BTreeMap<u32, BTreeMap<u32, u64>> = BTreeMap::new();
@@ -100,7 +89,6 @@ fn nvml_pid_vram() -> BTreeMap<u32, BTreeMap<u32, u64>> {
     out
 }
 
-/// RSS per PID via sysinfo's process table (memory-only refresh).
 fn process_rss() -> BTreeMap<u32, u64> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate};
     let mut out = BTreeMap::new();
@@ -116,7 +104,6 @@ fn process_rss() -> BTreeMap<u32, u64> {
     out
 }
 
-/// Mount point → free bytes via sysinfo.
 fn disk_free_map() -> BTreeMap<String, u64> {
     let mut out = BTreeMap::new();
     for disk in sysinfo::Disks::new_with_refreshed_list().list() {
@@ -126,9 +113,6 @@ fn disk_free_map() -> BTreeMap<String, u64> {
     out
 }
 
-/// Normalize a Windows mount path to a stable display key by trimming
-/// trailing separators: `C:\` → `C:`, `D:\models\` → `D:\models`.
-/// Pure helper so the key format is testable without a live system.
 fn mount_key(mount: &Path) -> String {
     mount.to_string_lossy().trim_end_matches(['\\', '/']).to_string()
 }

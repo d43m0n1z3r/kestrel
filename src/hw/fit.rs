@@ -1,21 +1,4 @@
-//! Pre-load fit calculator — `SPEC.md` §6.C.
-//! Total ≈ W_weights + KV(ctx, layers, n_kv, d_head, kv_dtype) × parallel + ComputeBuffer + Projector
-//!
-//! # Model-geometry approximations
-//!
-//! `ModelAsset` does not expose the GGUF tensor metadata needed for an exact KV
-//! cache size (n_layer, n_kv_head, d_head), so we derive them heuristically:
-//!
-//! - `n_layer ≈ round(sqrt(param_b) × 8)`, floored at 4. This tracks the real
-//!   depth curve tolerably: 0.5B→6, 1B→8, 3B→14, 7B→21, 13B→29, 70B→67 (real
-//!   llama-family values: 6/16/26/32/40/80) — conservative but the right order.
-//! - `d_head = 128` (dominant head width across modern families).
-//! - `n_kv_head = 8` (GQA is the modern default; non-GQA models are
-//!   *underestimated* by this, which we accept and document).
-//! - KV bytes = 2 (K+V) × ctx × n_layer × n_kv_head × d_head × bytes_per_elem × parallel.
-//! - If `param_count_b` is unknown, fall back to a weights-proportional
-//!   estimate: KV ≈ apparent_bytes × 0.12 × (ctx / 8192) — i.e. a mid-size
-//!   transformer holds roughly 12% of its weight bytes in KV per 8K context.
+//! Pre-load fit calculator
 use crate::error::{KestrelError, KestrelResult};
 use crate::model::{CompanionKind, ModelAsset};
 
@@ -23,10 +6,6 @@ use crate::model::{CompanionKind, ModelAsset};
 pub enum KvQuant { F16, Q8_0, Q4_0 }
 
 impl KvQuant {
-    /// Bytes per KV element (2 elements per token per kv-dim: K and V).
-    ///
-    /// Returns a fraction for block-quantized layouts: Q4_0 stores 32 elements
-    /// in 18 bytes (32×4-bit values + 2-byte fp16 scale) = 0.5625 B/elem.
     pub fn bytes_per_elem(self) -> f64 {
         match self { Self::F16 => 2.0, Self::Q8_0 => 1.0, Self::Q4_0 => 0.5625 }
     }
@@ -36,20 +15,12 @@ impl KvQuant {
     }
 }
 
-/// Compute/scratch buffer heuristic per parallel slot (CUDA graphs, activations,
-/// workspace). Real values range 200 MiB–2 GiB; 512 MiB is a sane middle.
 const COMPUTE_BUFFER_BYTES_PER_SLOT: u64 = 512 * 1024 * 1024;
-/// Approximated transformer head dimension.
 const EST_HEAD_DIM: u64 = 128;
-/// Approximated GQA key/value head count.
 const EST_KV_HEADS: u64 = 8;
-/// K and V caches are both materialized.
 const KV_K_V: u64 = 2;
-/// Fallback layer count when `param_count_b` is unknown (mid-size transformer).
 const FALLBACK_LAYERS: u64 = 24;
-/// Fallback KV: fraction of weight bytes held per 8K of context.
 const KV_BYTES_PER_WEIGHT_FRACTION: f64 = 0.12;
-/// Fallback KV: reference context for [`KV_BYTES_PER_WEIGHT_FRACTION`].
 const KV_REF_CTX: f64 = 8192.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
@@ -70,12 +41,10 @@ pub struct FitReport {
     pub max_safe_ctx: Option<u64>,
 }
 
-/// f64 → u64 without trapping on infinity/NaN (casts trap in debug builds).
 fn f64_to_u64_sat(v: f64) -> u64 {
     if v.is_nan() || v <= 0.0 { 0 } else { v.min(u64::MAX as f64) as u64 }
 }
 
-/// Approximated decoder layer count from parameter count (billions).
 pub fn estimate_layers(param_count_b: Option<f64>) -> u64 {
     match param_count_b {
         Some(b) if b.is_finite() && b > 0.0 => {
@@ -85,8 +54,6 @@ pub fn estimate_layers(param_count_b: Option<f64>) -> u64 {
     }
 }
 
-/// KV cache bytes per single context token (all parallel slots included).
-/// Uses the param-count approximation when available, else the weights-based one.
 fn kv_bytes_per_ctx_token(asset: &ModelAsset, kv: KvQuant, layers: u64, parallel: u64) -> f64 {
     let parallel = parallel.max(1) as f64;
     match asset.param_count_b {
@@ -105,7 +72,6 @@ fn kv_bytes_per_ctx_token(asset: &ModelAsset, kv: KvQuant, layers: u64, parallel
     }
 }
 
-/// Sum of mmproj projector companion bytes (loaded alongside the weights).
 fn projector_bytes(asset: &ModelAsset) -> u64 {
     asset.companion_files.iter()
         .filter(|c| c.kind == CompanionKind::Mmproj)
@@ -113,7 +79,6 @@ fn projector_bytes(asset: &ModelAsset) -> u64 {
         .sum()
 }
 
-/// Evaluate whether `asset` fits with the given knobs.
 pub fn evaluate(asset: &ModelAsset, ctx: u64, kv: KvQuant, parallel: u32,
                 free_vram: u64, free_ram: u64) -> KestrelResult<FitReport> {
     if ctx == 0 {
@@ -122,7 +87,7 @@ pub fn evaluate(asset: &ModelAsset, ctx: u64, kv: KvQuant, parallel: u32,
     let parallel = parallel.max(1) as u64;
 
     let layers = estimate_layers(asset.param_count_b);
-    let weights = asset.apparent_bytes; // quants on disk ≈ weights in VRAM
+    let weights = asset.apparent_bytes;
     let kv_per_token = kv_bytes_per_ctx_token(asset, kv, layers, parallel);
     let kv_bytes = f64_to_u64_sat(kv_per_token * ctx as f64);
     let compute = COMPUTE_BUFFER_BYTES_PER_SLOT.saturating_mul(parallel);
@@ -133,8 +98,6 @@ pub fn evaluate(asset: &ModelAsset, ctx: u64, kv: KvQuant, parallel: u32,
         .saturating_add(compute)
         .saturating_add(projector);
 
-    // How much of the total footprint the free VRAM covers (0..1). Layers
-    // offload roughly proportionally in llama.cpp, so this fraction drives -ngl.
     let fraction = if total == 0 {
         1.0
     } else {
@@ -150,7 +113,6 @@ pub fn evaluate(asset: &ModelAsset, ctx: u64, kv: KvQuant, parallel: u32,
         && total <= free_ram.saturating_add(free_vram)
     {
         // Weights+KV+compute must at least fit across VRAM+RAM to be loadable
-        // at all; `ngl` is the layer count to keep on the GPU.
         FitVerdict::PartialOffload { recommended_ngl: ngl }
     } else if total <= free_ram {
         FitVerdict::CpuOnly
@@ -158,11 +120,8 @@ pub fn evaluate(asset: &ModelAsset, ctx: u64, kv: KvQuant, parallel: u32,
         FitVerdict::OomRisk
     };
 
-    // Max context that fits entirely in free VRAM: fixed costs (weights,
-    // compute, projector) + kv(ctx) ≤ free_vram → closed form.
     let fixed = weights.saturating_add(compute).saturating_add(projector);
     let max_safe_ctx = if fixed >= free_vram {
-        // Not even the context-free costs fit — no safe context exists.
         None
     } else {
         let headroom = free_vram - fixed;
@@ -190,24 +149,15 @@ pub fn evaluate(asset: &ModelAsset, ctx: u64, kv: KvQuant, parallel: u32,
 }
 
 // ---------------------------------------------------------------------------
-// Decode-speed estimate (memory-bound ceiling)
 // ---------------------------------------------------------------------------
 
-/// Estimated decode throughput for one model on this machine's memory paths.
 #[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct SpeedEstimate {
-    /// Tokens/s fully GPU-resident. `None` when no GPU is present.
     pub gpu_tok_s: Option<f64>,
-    /// Tokens/s CPU-only (system RAM path).
     pub cpu_tok_s: f64,
-    /// Weight bytes assumed read per token (for the `est` label's honesty).
     pub bytes_per_token: f64,
 }
 
-/// GPU memory bandwidth (theoretical, GB/s) from the card name.
-/// A deliberately small table — common cards only; anything unrecognized
-/// falls back to [`UNKNOWN_GPU_BANDWIDTH_GB_S`]. Laptop variants of the
-/// 4060/4070 use the 256-bit-bus numbers, not the desktop ones.
 fn gpu_bandwidth_bytes_s(name: &str) -> f64 {
     let n = name.to_lowercase();
     const GB: f64 = 1e9;
@@ -231,23 +181,11 @@ fn gpu_bandwidth_bytes_s(name: &str) -> f64 {
     UNKNOWN_GPU_BANDWIDTH_GB_S * GB
 }
 
-/// Bandwidth guess for GPUs not in the table (order-of-magnitude honest).
 const UNKNOWN_GPU_BANDWIDTH_GB_S: f64 = 200.0;
-/// Fraction of theoretical bandwidth llama.cpp decode actually reaches
-/// (memory-bound streaming: 60–80% on measured GPUs).
 const BANDWIDTH_EFFICIENCY: f64 = 0.7;
-/// Effective CPU-side weight-streaming bandwidth (dual-channel DDR4/DDR5
-/// laptop, incl. inference-kernel overheads — not the theoretical bus speed).
 const CPU_EFFECTIVE_BANDWIDTH_BYTES_S: f64 = 25.0e9;
 
-/// Decode tok/s ≈ effective memory bandwidth ÷ bytes touched per token.
-///
-/// Each decoded token streams the (quantized) weights once and writes one KV
-/// entry — that is the memory-bound ceiling for DENSE models. MoE models read
-/// only their active experts, so they beat this estimate; partial offload
-/// lands between the two numbers. Label it "est" in UIs.
 pub fn estimate_speed(asset: &ModelAsset, gpu: Option<&crate::model::Gpu>) -> SpeedEstimate {
-    // Weights once per token + one f16 KV entry written per token (single slot).
     let layers = estimate_layers(asset.param_count_b);
     let kv_per_token = kv_bytes_per_ctx_token(asset, KvQuant::F16, layers, 1);
     let bytes_per_token = asset.apparent_bytes as f64 + kv_per_token.max(0.0);
@@ -307,11 +245,6 @@ mod tests {
 
     #[test]
     fn kv_cache_sizes_for_fixed_config() {
-        // 16B params → estimated layers = round(sqrt(16)×8) = 32.
-        // ctx=8192, layers=32, kv_dim=1024 (8 heads × 128), parallel=1:
-        //   f16 = 2 × 8192 × 32 × 1024 × 2.0   = 1_073_741_824
-        //   q8_0 = … × 1.0                      =   536_870_912
-        //   q4_0 = … × 0.5625                   =   301_989_888
         let a = asset(Some(16.0), 4 * GB, None);
         let (ctx, par) = (8192u64, 1u32);
         let f16 = evaluate(&a, ctx, KvQuant::F16, par, u64::MAX / 2, u64::MAX / 2).unwrap().kv_cache_bytes;
@@ -321,7 +254,7 @@ mod tests {
         assert_eq!(q8, 536_870_912);
         assert_eq!(q4, 301_989_888);
         assert_eq!(q8, f16 / 2);
-        assert_eq!(q4, f16 * 9 / 32); // 0.5625 = 18/32
+        assert_eq!(q4, f16 * 9 / 32);
     }
 
     #[test]
@@ -336,8 +269,6 @@ mod tests {
 
     #[test]
     fn full_gpu_when_plenty_free() {
-        // 7B model: 4 GB weights + ~0.70 GB f16 KV (21 layers) + 0.5 GB
-        // compute ≈ 5.24 GB total.
         let a = asset(Some(7.0), 4 * GB, None);
         let r = evaluate(&a, 8192, KvQuant::F16, 1, 24 * GB, 32 * GB).unwrap();
         assert_eq!(r.verdict, FitVerdict::FullGpu);
@@ -348,8 +279,6 @@ mod tests {
 
     #[test]
     fn partial_offload_recommends_sane_ngl() {
-        // 7B model ≈ 5.24 GB total (21 layers); 3 GB free VRAM, 32 GB RAM
-        // → partial offload with 0 < ngl < 21.
         let a = asset(Some(7.0), 4 * GB, None);
         let r = evaluate(&a, 8192, KvQuant::F16, 1, 3 * GB, 32 * GB).unwrap();
         let layers = estimate_layers(Some(7.0));
@@ -371,7 +300,6 @@ mod tests {
 
     #[test]
     fn oom_risk_when_never_fits() {
-        // 40B model weights alone dwarf free RAM; VRAM is zero.
         let a = asset(Some(40.0), 24 * GB, None);
         let r = evaluate(&a, 8192, KvQuant::F16, 1, 0, 4 * GB).unwrap();
         assert_eq!(r.verdict, FitVerdict::OomRisk);
@@ -382,7 +310,6 @@ mod tests {
         let a = asset(Some(7.0), 4 * GB, None);
         let one = evaluate(&a, 4096, KvQuant::Q8_0, 1, u64::MAX / 2, u64::MAX / 2).unwrap();
         let two = evaluate(&a, 4096, KvQuant::Q8_0, 2, u64::MAX / 2, u64::MAX / 2).unwrap();
-        // KV doubles with 2 parallel slots; total grows by KV + one compute buffer.
         assert_eq!(two.kv_cache_bytes, one.kv_cache_bytes * 2);
         assert_eq!(
             two.total_estimate_bytes - one.total_estimate_bytes,
@@ -392,36 +319,27 @@ mod tests {
 
     #[test]
     fn max_safe_ctx_closed_form_and_native_cap() {
-        // 7B → 21 estimated layers. Fixed costs = 4 GB weights + 0.5 GB
-        // compute = 4_536_870_912 B; f16 KV ≈ 2×8×128×21×2 = 86_016 B/token.
-        // 8 GB VRAM − fixed = 3_463_129_088 B → ctx ≈ 40.3K tokens.
         let a = asset(Some(7.0), 4 * GB, None);
         let r = evaluate(&a, 8192, KvQuant::F16, 1, 8 * GB, 32 * GB).unwrap();
         let ctx = r.max_safe_ctx.expect("safe ctx should exist");
         assert!(ctx > 8192, "8192 must fit; got {ctx}");
         assert!(ctx < 45_000);
 
-        // Native context caps the answer when the VRAM headroom exceeds it.
         let a_capped = asset(Some(7.0), 4 * GB, Some(4096));
         let r = evaluate(&a_capped, 8192, KvQuant::F16, 1, 8 * GB, 32 * GB).unwrap();
         assert_eq!(r.max_safe_ctx, Some(4096));
 
-        // Weights alone exceed VRAM → no safe context at all.
         let r = evaluate(&a, 8192, KvQuant::F16, 1, 2 * GB, 32 * GB).unwrap();
         assert_eq!(r.max_safe_ctx, None);
     }
 
     #[test]
     fn weights_fallback_kv_when_param_count_unknown() {
-        // No param count → KV ≈ apparent × 0.12 × (ctx / 8192) ≈ 4.8e8 B at
-        // 8K for a 4 GB model (compared with a relative tolerance: the
-        // per-token division/multiplication round-trips through f64).
         let a = asset(None, 4 * GB, None);
         let r = evaluate(&a, 8192, KvQuant::F16, 1, u64::MAX / 2, u64::MAX / 2).unwrap();
         let expected = 4.0 * KV_BYTES_PER_WEIGHT_FRACTION * GB as f64;
         assert!((r.kv_cache_bytes as f64 - expected).abs() / expected < 1e-6);
 
-        // And ctx scales linearly from there (×2 ctx ⇒ ×2 KV, exact in f64).
         let r16k = evaluate(&a, 16_384, KvQuant::F16, 1, u64::MAX / 2, u64::MAX / 2).unwrap();
         assert_eq!(r16k.kv_cache_bytes, r.kv_cache_bytes * 2);
     }
@@ -465,22 +383,17 @@ mod tests {
             power_watts: None,
         };
         let est = estimate_speed(&a, Some(&gpu4050));
-        // Laptop 4050: 0.7 × 192 GB/s ÷ ~2.6 GB/token ≈ 51 tok/s.
         let gpu = est.gpu_tok_s.expect("gpu present");
         assert!(gpu > 40.0 && gpu < 60.0, "gpu estimate {gpu}");
-        // CPU path: 25 GB/s ÷ 2.6 GB ≈ 9.6 tok/s.
         assert!(est.cpu_tok_s > 7.0 && est.cpu_tok_s < 12.0, "cpu estimate {}", est.cpu_tok_s);
 
-        // Bigger weights → proportionally slower.
         a.apparent_bytes = 5_200_000_000;
         let half = estimate_speed(&a, Some(&gpu4050));
         assert!((half.cpu_tok_s * 2.0 - est.cpu_tok_s).abs() < 0.2, "2× weights ≈ half speed");
 
-        // No GPU → None.
         let no_gpu = estimate_speed(&a, None);
         assert!(no_gpu.gpu_tok_s.is_none());
 
-        // Unknown GPU falls back to the table default (200 GB/s).
         let mystery = crate::model::Gpu { name: "ZeroRacer 9000".into(), ..gpu4050 };
         let m = estimate_speed(&a, Some(&mystery)).gpu_tok_s.unwrap();
         assert!(m > 0.0 && m < gpu, "unknown card uses conservative default");

@@ -1,5 +1,4 @@
-//! Logs — unified tailing of local AI server logs with OOM/CUDA/NaN/error
-//! classification (`SPEC.md` §6.G).
+//! Unified log tailing (journald + files) with OOM/CUDA/error classification and key debugging.
 
 use crate::error::KestrelResult;
 use std::path::PathBuf;
@@ -26,19 +25,14 @@ pub struct LogsReport {
     pub lines: Vec<Line>,
 }
 
-/// How many lines to tail per source.
 const TAIL_LINES: usize = 100;
 
-/// Read window for tailing: only the last 64 KiB of a file are read so a
-/// multi-MB server log can't make the TUI logs tab (redrawn at 250 ms) slow.
 const TAIL_WINDOW: u64 = 64 * 1024;
 
 // ---------------------------------------------------------------------------
-// Kestrel's own always-on event log (~/.local/state/kestrel/)
 // ---------------------------------------------------------------------------
 
 /// State dir: `$KESTREL_STATE_DIR` > `$XDG_STATE_HOME/kestrel` >
-/// `~/.local/state/kestrel`. Override the env var in tests.
 pub fn state_dir() -> PathBuf {
     if let Ok(d) = std::env::var("KESTREL_STATE_DIR") {
         if !d.is_empty() {
@@ -54,7 +48,6 @@ pub fn state_dir() -> PathBuf {
     PathBuf::from(home).join(".local/state/kestrel")
 }
 
-/// Append one event line: `2026-12-21T20:31:02Z [load] loaded …`. Best-effort
 /// — logging must never fail an operation (disk full / read-only fs ignored).
 pub fn log_event(source: &str, msg: &str) {
     let dir = state_dir();
@@ -75,13 +68,11 @@ pub fn log_event(source: &str, msg: &str) {
     }
 }
 
-/// Where a spawned llama-server's stderr is captured:
 /// `<state_dir>/llama_cpp-<port>.log` (always on disk, tailable, never hidden).
 pub fn llama_log_path(port: u16) -> PathBuf {
     state_dir().join(format!("llama_cpp-{port}.log"))
 }
 
-/// Kestrel's own log files (event log + captured llama-server stderr).
 pub fn kestrel_log_files() -> Vec<PathBuf> {
     let dir = state_dir();
     let mut out = Vec::new();
@@ -106,12 +97,8 @@ pub fn kestrel_log_files() -> Vec<PathBuf> {
 }
 
 // ---------------------------------------------------------------------------
-// Source discovery
 // ---------------------------------------------------------------------------
 
-/// Files that *exist* under `~/.ollama/logs/*.log`, the LM Studio log
-/// (platform-appropriate path) and kestrel's own state-dir logs. Missing
-/// paths are skipped silently.
 pub fn default_log_files() -> Vec<PathBuf> {
     let mut out = Vec::new();
     let Some(home) = std::env::var("HOME").ok().filter(|h| !h.is_empty()) else {
@@ -119,7 +106,6 @@ pub fn default_log_files() -> Vec<PathBuf> {
     };
     let home = PathBuf::from(home);
 
-    // Ollama: every *.log in ~/.ollama/logs
     let ollama_logs = home.join(".ollama").join("logs");
     if let Ok(entries) = std::fs::read_dir(&ollama_logs) {
         let mut logs: Vec<PathBuf> = entries
@@ -131,7 +117,6 @@ pub fn default_log_files() -> Vec<PathBuf> {
         out.extend(logs);
     }
 
-    // LM Studio server log path differs per OS.
     #[cfg(target_os = "macos")]
     let lmstudio = home.join("Library/Application Support/LM Studio/server-logs");
     #[cfg(not(target_os = "macos"))]
@@ -139,17 +124,13 @@ pub fn default_log_files() -> Vec<PathBuf> {
     if lmstudio.exists() {
         out.push(lmstudio);
     }
-    // Kestrel's own always-on logs (event log + captured llama-server stderr).
     out.extend(kestrel_log_files());
     out
 }
 
 // ---------------------------------------------------------------------------
-// Classification
 // ---------------------------------------------------------------------------
 
-/// Case-insensitive substring classification. Priority: OOM beats CUDA beats
-/// NaN beats generic errors ("CUDA out of memory" is an OOM, not plain CUDA).
 fn classify(line: &str) -> LineClass {
     let lower = line.to_lowercase();
     if lower.contains("out of memory") || lower.contains("oom") || lower.contains("cuda_error_out_of_memory")
@@ -170,9 +151,6 @@ fn classify(line: &str) -> LineClass {
 // journalctl (command builder only — never spawned by `run`)
 // ---------------------------------------------------------------------------
 
-/// Build (do NOT spawn) the journalctl command for a unit. `run()` only
-/// reports availability; following is left to the user's shell:
-/// `journalctl -u ollama -n 100 --no-pager` / add `-f` to follow.
 pub fn journalctl_cmd(unit: Option<&str>, follow: bool, lines: usize) -> std::process::Command {
     let mut cmd = std::process::Command::new("journalctl");
     if let Some(u) = unit {
@@ -186,11 +164,8 @@ pub fn journalctl_cmd(unit: Option<&str>, follow: bool, lines: usize) -> std::pr
 }
 
 // ---------------------------------------------------------------------------
-// Tail helper
 // ---------------------------------------------------------------------------
 
-/// Last `n` lines of a file, reading at most the trailing [`TAIL_WINDOW`]
-/// bytes (server logs can grow unbounded; the TUI tails every redraw).
 fn tail_lines(path: &std::path::Path, n: usize) -> Option<Vec<String>> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(path).ok()?;
@@ -200,7 +175,6 @@ fn tail_lines(path: &std::path::Path, n: usize) -> Option<Vec<String>> {
     let mut buf = String::new();
     file.read_to_string(&mut buf).ok()?;
     let mut lines: Vec<&str> = buf.lines().collect();
-    // A mid-UTF-8 / mid-line window start leaves one bogus first line — drop it.
     if start > 0 && !lines.is_empty() {
         lines.remove(0);
     }
@@ -209,11 +183,8 @@ fn tail_lines(path: &std::path::Path, n: usize) -> Option<Vec<String>> {
 }
 
 // ---------------------------------------------------------------------------
-// run()
 // ---------------------------------------------------------------------------
 
-/// Classify + collect the last `lines` lines from `files`, optionally filtered
-/// by `target` substring on the path (no match → all files, noted by caller).
 pub fn tail_from_files(files: &[PathBuf], lines: usize) -> Vec<Line> {
     let mut out = Vec::new();
     for path in files {
@@ -227,7 +198,6 @@ pub fn tail_from_files(files: &[PathBuf], lines: usize) -> Vec<Line> {
     out
 }
 
-/// journald capture for a unit (ollama logs there on systemd hosts).
 fn journald_lines(unit: &str, lines: usize) -> Option<Vec<String>> {
     let out = journalctl_cmd(Some(unit), false, lines).output().ok()?;
     if !out.status.success() {
@@ -237,13 +207,6 @@ fn journald_lines(unit: &str, lines: usize) -> Option<Vec<String>> {
     Some(text.lines().map(str::to_string).collect())
 }
 
-/// `kestrel logs [target] [-f] [--lines N]`.
-///
-/// - `target == "ollama"` (or provider ollama) → journald unit `ollama` when
-///   available (real `journalctl -u ollama -n N --no-pager`), falling back to
-///   `~/.ollama/logs/*.log` + LM Studio paths.
-/// - `-f` → follow mode: only the ollama journald unit is supported; the child
-///   journalctl inherits the terminal and runs until Ctrl+C.
 pub fn tail(target: Option<&str>, follow: bool, lines: usize) -> KestrelResult<LogsReport> {
     let wants_ollama = target.is_none_or(|t| t.eq_ignore_ascii_case("ollama"));
 
@@ -263,7 +226,6 @@ pub fn tail(target: Option<&str>, follow: bool, lines: usize) -> KestrelResult<L
         ));
     }
 
-    // Non-follow: journald first for ollama, file sources otherwise/always.
     let mut all_lines: Vec<Line> = Vec::new();
     let mut source_note = String::new();
     if wants_ollama {
@@ -317,7 +279,6 @@ pub fn run() -> KestrelResult<LogsReport> {
 }
 
 // ---------------------------------------------------------------------------
-// Tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -390,7 +351,6 @@ mod tests {
     #[test]
     fn classify_info_and_case_insensitivity() {
         assert_eq!(classify("server listening on 127.0.0.1:8080"), LineClass::Info);
-        // case-insensitive: uppercase / mixed case still classified
         assert_eq!(classify("Out Of Memory"), LineClass::Oom);
         assert_eq!(classify("CUDA DEVICE 0"), LineClass::Cuda);
         assert_eq!(classify("eRrOr: bad request"), LineClass::Error);
@@ -403,7 +363,6 @@ mod tests {
         std::fs::write(&p, "l1\nl2\nl3\nl4\n").unwrap();
         let t = tail_lines(&p, 2).unwrap();
         assert_eq!(t, vec!["l3".to_string(), "l4".to_string()]);
-        // n larger than file → whole file
         let t = tail_lines(&p, 100).unwrap();
         assert_eq!(t.len(), 4);
     }
@@ -415,13 +374,11 @@ mod tests {
         let long_line = "x".repeat(200_000);
         let content = format!("{long_line}\nlast after window\n");
         std::fs::write(&p, &content).unwrap();
-        // 200 kB line exceeds the 64 kB window: the tail still returns the
         // final line, never fails or reads the whole file.
         let t = tail_lines(&p, 5).unwrap();
         assert_eq!(t.last().map(String::as_str), Some("last after window"));
     }
 
-    /// Serializes tests that mutate process-global env (edition-2024 unsafe).
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]

@@ -1,20 +1,11 @@
-//! Safetensors parser — reads the 8-byte length + JSON header (tensor count,
-//! dtypes, byte offsets) plus sibling `config.json` / `generation_config.json`.
-//! Detects AWQ/GPTQ/FP8/EXL2 quantization metadata. **Never loads tensor data.**
-//!
-//! Format: https://huggingface.co/docs/safetensors/index
+//! Zero-load safetensors parser: JSON header + sibling config.json quantization detection.
 
 use crate::error::{KestrelError, KestrelResult};
 use crate::model::{ModelAsset, ModelFormat};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// Check magic (safetensors has no magic; identified by valid 8-byte header length
-/// followed by `{`). Exported so `parsers::parse_any` can sniff.
 pub fn detects_safetensors(magic: &[u8; 4]) -> bool {
-    // First 4 bytes of the u64le header length for real files are typically
-    // small (< 256 MB header); bytes 0..=3 are the low 32 bits. Heuristic only;
-    // real validation happens in read_header.
     u32::from_le_bytes(*magic) < 256 * 1024 * 1024
 }
 
@@ -33,7 +24,6 @@ pub struct TensorInfo {
     pub __metadata__: Option<BTreeMap<String, String>>,
 }
 
-/// Read + validate the JSON header of a safetensors file (header-only).
 pub fn read_header(path: &Path) -> KestrelResult<(SafetensorsHeader, u64)> {
     let mut f = std::fs::File::open(path)?;
     use std::io::Read;
@@ -53,7 +43,6 @@ pub fn read_header(path: &Path) -> KestrelResult<(SafetensorsHeader, u64)> {
     Ok((header, header_len))
 }
 
-/// Parse a `.safetensors` file (single or first shard) into a `ModelAsset`.
 pub fn parse(path: &Path) -> KestrelResult<ModelAsset> {
     let (header, _) = read_header(path)?;
     let tensor_count = header.tensors.len();
@@ -117,7 +106,6 @@ pub fn parse(path: &Path) -> KestrelResult<ModelAsset> {
     Ok(asset)
 }
 
-/// Detect AWQ / GPTQ / FP8 / EXL2 / bits-and-bytes quant from config.json.
 fn detect_quant(config: &Option<serde_json::Value>) -> Option<String> {
     let c = config.as_ref()?;
     let qconf = c.get("quantization_config")?;
@@ -132,11 +120,9 @@ fn detect_quant(config: &Option<serde_json::Value>) -> Option<String> {
     if qconf.get("quant_method").and_then(|v| v.as_str()) == Some("fp8") {
         return Some("FP8".into());
     }
-    // EXL2 leaves a marker in config
     if let Some(exl2) = qconf.get("exl2").and_then(|v| v.get("bits").and_then(|b| b.as_f64())) {
         return Some(format!("EXL2-{:.1}", exl2));
     }
-    // GPTQ legacy top-level keys
     if c.get("bits").is_some() && c.get("group_size").is_some() {
         return Some("GPTQ".into());
     }
@@ -157,7 +143,6 @@ mod tests {
     fn parses_synthetic_safetensors() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("model.safetensors");
-        // header: {"weight":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]}}
         let json = br#"{"weight":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]}}"#;
         let mut file = Vec::new();
         file.extend_from_slice(&(json.len() as u64).to_le_bytes());

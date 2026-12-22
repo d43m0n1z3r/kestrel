@@ -1,8 +1,4 @@
-//! LocalAI (`:8080`, OpenAI-compatible) — adapter implementing `ProviderAdapter`.
-//!
-//! Live: `/v1/models` on the configured host. Disk: none by default; only
-//! `[providers.localai] extra_model_dirs` from the config are scanned
-//! (user-configured / container-mounted model dirs).
+//! LocalAI adapter: OpenAI-dialect probe + configured model directory scan.
 
 use crate::config::Config;
 use crate::error::KestrelResult;
@@ -92,8 +88,6 @@ pub(crate) fn corrupt_asset(path: &Path, provider_id: &str, kind: ProviderKind) 
     }
 }
 
-/// Recursive header-only walk of one model dir, capped at `budget` files.
-/// Returns the remaining budget so multiple dirs share one cap.
 pub(crate) fn scan_model_dir(
     dir: &Path,
     provider_id: &str,
@@ -150,7 +144,6 @@ impl ProviderAdapter for LocalaiAdapter {
     async fn scan(&self) -> KestrelResult<ProviderScan> {
         let base = self.base_url.trim_end_matches('/').to_string();
 
-        // Disk truth from configured extra dirs (shared cap).
         let mut assets = Vec::new();
         let mut budget = MAX_FILES;
         for d in &self.extra_model_dirs {
@@ -158,7 +151,6 @@ impl ProviderAdapter for LocalaiAdapter {
             scan_model_dir(&expanded, "localai", ProviderKind::Localai, &mut assets, &mut budget);
         }
 
-        // Live truth: OpenAI-compatible /v1/models.
         let http = http_client()?;
         let resp = match http.get(format!("{base}/v1/models")).send().await {
             Ok(r) => r,

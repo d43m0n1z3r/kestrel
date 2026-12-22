@@ -1,8 +1,4 @@
-//! SGLang (`:30000`, OpenAI-compatible + Prometheus metrics) — adapter implementing
-//! `ProviderAdapter`.
-//!
-//! `/health` (200 = ready), `/v1/models` for ids, `/get_model_info` for the
-//! `model_path` storage hint, `/metrics` for live counters.
+//! SGLang adapter: OpenAI-dialect probe, /ready + /metrics, auth-state detection.
 
 use crate::config::Config;
 use crate::error::KestrelResult;
@@ -52,7 +48,6 @@ fn provider_row(base: &str, status: ProviderStatus) -> Provider {
     }
 }
 
-/// Pull a metric trying several naming variants (SGLang prefixes shift between releases).
 fn metric_of(metrics: &BTreeMap<String, f64>, names: &[&str]) -> Option<u32> {
     names
         .iter()
@@ -70,7 +65,6 @@ impl ProviderAdapter for SglangAdapter {
         let base = self.base_url.trim_end_matches('/').to_string();
         let http = http_client()?;
 
-        // Health gate: connect failure → Unreachable, 401/403 → AuthRequired.
         let health = match http.get(format!("{base}/health")).send().await {
             Ok(r) => r.status().as_u16(),
             Err(_) => {
@@ -88,11 +82,10 @@ impl ProviderAdapter for SglangAdapter {
         }
         let status = match health {
             200 => ProviderStatus::Running,
-            503 => ProviderStatus::Degraded, // server up, still loading
+            503 => ProviderStatus::Degraded,
             _ => ProviderStatus::Degraded,
         };
 
-        // Model ids via OpenAI-compatible endpoint.
         let ids = match http.get(format!("{base}/v1/models")).send().await {
             Ok(r) if r.status().as_u16() == 200 => r
                 .json::<serde_json::Value>()
@@ -102,8 +95,6 @@ impl ProviderAdapter for SglangAdapter {
             _ => Vec::new(),
         };
 
-        // Storage hint: /get_model_info → { model_path }. If the path parses
-        // (zero-load), emit it as a disk-truth anchor for reconcile tier 2.
         let mut assets: Vec<ModelAsset> = Vec::new();
         if let Ok(info) = http.get(format!("{base}/get_model_info")).send().await {
             if info.status().as_u16() == 200 {
@@ -132,7 +123,6 @@ impl ProviderAdapter for SglangAdapter {
             }
         }
 
-        // Prometheus metrics (same text format as vLLM).
         let metrics = match http.get(format!("{base}/metrics")).send().await {
             Ok(r) if r.status().as_u16() == 200 => r
                 .text()
@@ -231,7 +221,6 @@ host = ""
 
     #[test]
     fn get_model_info_shape_is_handled() {
-        // /get_model_info returns {"model_path": "..."} — assert our extraction logic.
         let v: serde_json::Value =
             serde_json::from_str(r#"{"model_path": "/hf/models--x--y/snapshots/abc"}"#).unwrap();
         assert_eq!(
