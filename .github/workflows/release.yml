@@ -22,11 +22,12 @@ jobs:
           - target: aarch64-unknown-linux-musl
             os: ubuntu-latest
             use_cross: true
-          # One macOS runner builds BOTH darwin targets: two hosted-runner
-          # acquisitions instead of two jobs' worth (GitHub-arm64 capacity
-          # failures left the release stuck on "job not acquired" before).
+          # One macOS runner builds BOTH darwin targets. Pinned to the Intel
+          # image on purpose: the arm64 hosted pool repeatedly failed job
+          # acquisition ("capacity constraints", twice on 2026-12-22) and an
+          # Intel Xcode toolchain cross-compiles aarch64-apple-darwin fine.
           - target: apple-darwin
-            os: macos-latest
+            os: macos-15-intel
             use_cross: false
             apple: true
           - target: x86_64-pc-windows-msvc
