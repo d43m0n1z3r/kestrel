@@ -79,7 +79,8 @@ First flight:
 ```bash
 kestrel top        # the dashboard (try the mouse — click tabs, scroll lists)
 kestrel status     # one-shot overview
-kestrel fit llama3.1:8b --ctx 131072    # will it fit? at what speed?
+kestrel fit qwen35-4b:256k --ctx 131072  # will it fit? at what speed?
+#   (works with ollama tags, HF-cache repos, or direct file paths)
 ```
 
 ```bash
@@ -158,7 +159,7 @@ kestrel status [--compact]          # fleet overview
 kestrel top                         # live dashboard
 kestrel ls [--unique|--all-refs]    # inventory (name, quant, size, integrity)
 kestrel inspect <model>             # header dump: arch, params, ctx, tensors
-kestrel fit <model> --ctx 32768     # will it fit? verdict + max safe ctx
+kestrel fit <model> --ctx 32768     # <model> = ollama tag, HF-cache repo, or file path
 kestrel load <model> [--ttl 15m]    # warm it (confirm-less, explicit)
 kestrel unload <model>              # evict / SIGTERM the server
 kestrel free [--keep m]             # emergency VRAM reclaim

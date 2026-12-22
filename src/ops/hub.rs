@@ -631,6 +631,46 @@ fn score_tag(model: &str, tag: &TagInfo, host: &HostInfo) -> Suggestion {
     }
 }
 
+/// Resolve a model reference (ollama tag/name, HF-cache repo, canonical id,
+/// or display name) into the best matching inventory asset. Exact matches
+/// win; case-insensitive contains is the fallback. `None` = nothing found.
+pub async fn resolve_by_name(
+    cfg: &crate::config::Config,
+    model: &str,
+) -> KestrelResult<Option<crate::model::ModelAsset>> {
+    let needle = model.trim().to_lowercase();
+    if needle.is_empty() {
+        return Ok(None);
+    }
+    for adapter in crate::providers::registry(cfg) {
+        let Ok(scan) = adapter.scan().await else { continue };
+        // Pass 1: exact (tag/local-ref/canonical id/display name).
+        for a in &scan.assets {
+            if a.display_name.to_lowercase() == needle
+                || a.canonical_id.to_lowercase() == needle
+                || a
+                    .provider_refs
+                    .iter()
+                    .any(|r| r.local_ref.to_lowercase() == needle)
+            {
+                return Ok(Some(a.clone()));
+            }
+        }
+        // Pass 2: case-insensitive contains ("phi3" → "phi3:latest").
+        for a in &scan.assets {
+            if a.display_name.to_lowercase().contains(&needle)
+                || a
+                    .provider_refs
+                    .iter()
+                    .any(|r| r.local_ref.to_lowercase().contains(&needle))
+            {
+                return Ok(Some(a.clone()));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Evaluate catalog entries against this machine: fetch each model page or
 /// HF file tree (cached), score every tag/gguf, keep the best per model,
 /// rank. Both ollama and huggingface entries participate.

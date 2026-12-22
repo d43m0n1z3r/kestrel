@@ -814,16 +814,29 @@ fn cmd_hw(out: &cli::OutputOpts) -> KestrelResult<u8> {
 
 fn cmd_fit(model: &str, ctx: Option<u64>, kv: &str, parallel: u32, out: &cli::OutputOpts) -> KestrelResult<u8> {
     let path = std::path::Path::new(model);
-    let mut asset = parsers::parse_any(path)?;
-    // Fill the sampled content hash (3-chunk BLAKE3) for a complete canonical id.
-    if asset.content_hash.is_none() {
-        if let Ok(h) = ops::storage::sample_hash(path) {
-            let quant = asset.quantization.clone();
-            let family = asset.family.clone();
-            asset.content_hash = Some(h.clone());
-            asset.canonical_id = model::canonical_id(asset.format, family.as_deref(), quant.as_deref(), Some(&h));
+    // Paths are parsed from disk; anything else resolves through the
+    // provider inventory (ollama tags/names, HF-cache repos, raw dirs).
+    let asset = if path.is_file() {
+        let mut asset = parsers::parse_any(path)?;
+        // Fill the sampled content hash (3-chunk BLAKE3) for a complete canonical id.
+        if asset.content_hash.is_none() {
+            if let Ok(h) = ops::storage::sample_hash(path) {
+                let quant = asset.quantization.clone();
+                let family = asset.family.clone();
+                asset.content_hash = Some(h.clone());
+                asset.canonical_id = model::canonical_id(asset.format, family.as_deref(), quant.as_deref(), Some(&h));
+            }
         }
-    }
+        asset
+    } else {
+        let cfg = config::Config::load();
+        let rt = rt()?;
+        rt.block_on(ops::hub::resolve_by_name(&cfg, model))?.ok_or_else(|| {
+            error::KestrelError::Runtime(format!(
+                "`{model}` is not a local file and no installed model matches it — try `kestrel ls` for loadable names"
+            ))
+        })?
+    };
     let kvq = hw::fit::KvQuant::parse(kv)?;
     let ctx = ctx.or(asset.context_max).unwrap_or(4096);
     let report = hw::fit::evaluate(&asset, ctx, kvq, parallel, u64::MAX / 2, u64::MAX / 2)?;
