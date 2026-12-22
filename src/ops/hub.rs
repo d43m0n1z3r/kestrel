@@ -671,6 +671,91 @@ pub async fn resolve_by_name(
     Ok(None)
 }
 
+/// Resolve a **possibly-not-installed** model reference from the Hub
+/// catalogs — ollama.com library pages (per-tag size + native ctx) or HF
+/// file trees (per-file size) — as a synthetic asset for the fit calculator.
+/// This is what lets `kestrel fit llama3.1:8b` score a model that was never
+/// pulled.
+pub async fn resolve_remote(model: &str) -> KestrelResult<crate::model::ModelAsset> {
+    let model = model.trim();
+    let miss = |what: String| crate::error::KestrelError::Runtime(what);
+
+    // HF form: hf.co/<repo>[:<file>]
+    if let Some(rest) = model.strip_prefix("hf.co/") {
+        let (repo, file) = match rest.split_once(':') {
+            Some((r, f)) => (r.to_string(), Some(f.to_string())),
+            None => (rest.to_string(), None),
+        };
+        let files = hf_files_cached(&repo).await?;
+        let pick = match &file {
+            Some(f) => files
+                .iter()
+                .find(|t| &t.tag == f)
+                .ok_or_else(|| miss(format!("hf.co/{repo}: file `{f}` not found")))?,
+            None => files
+                .iter()
+                .max_by_key(|t| t.size_bytes)
+                .ok_or_else(|| miss(format!("hf.co/{repo}: no gguf files on the page")))?,
+        };
+        return Ok(synthetic_asset(&format!("hf.co/{repo}"), pick));
+    }
+
+    // Ollama form: name[:tag]
+    let (name, tag) = match model.split_once(':') {
+        Some((n, t)) => (n.to_string(), Some(t.to_string())),
+        None => (model.to_string(), None),
+    };
+    let page = model_page_cached(&name).await?;
+    let ti = match &tag {
+        Some(t) => page
+            .tags
+            .iter()
+            .find(|x| x.tag == *t)
+            .ok_or_else(|| {
+                miss(format!(
+                    "hub: tag `{t}` not found for `{name}` (available: {})",
+                    page.tags.iter().map(|x| x.tag.as_str()).collect::<Vec<_>>().join(", ")
+                ))
+            })?,
+        None => page
+            .tags
+            .iter()
+            .find(|x| x.tag == "latest")
+            .or_else(|| page.tags.first())
+            .ok_or_else(|| miss(format!("hub: no tags for `{name}`")))?,
+    };
+    Ok(synthetic_asset(&name, ti))
+}
+
+/// Build a fit-calculator-ready asset from registry metadata alone.
+fn synthetic_asset(name: &str, t: &TagInfo) -> crate::model::ModelAsset {
+    // ~Q4-class quant: ≈0.6 bytes per parameter (labeled est downstream).
+    let params_est_b = t.size_bytes as f64 / 6.0e8;
+    crate::model::ModelAsset {
+        canonical_id: format!("{}:{}", name, t.tag),
+        display_name: format!("{}:{}", name, t.tag),
+        provider_refs: vec![],
+        storage_paths: vec![],
+        family: None,
+        architecture: None,
+        param_count_b: Some(params_est_b),
+        format: crate::model::ModelFormat::Gguf,
+        quantization: None,
+        apparent_bytes: t.size_bytes,
+        unique_bytes: t.size_bytes,
+        content_hash: None,
+        dedupe_group_id: None,
+        context_max: t.ctx,
+        modalities: vec![],
+        capabilities: vec![],
+        companion_files: vec![],
+        license: None,
+        integrity_status: crate::model::IntegrityStatus::Ok,
+        last_modified: None,
+        last_used_at: None,
+    }
+}
+
 /// Evaluate catalog entries against this machine: fetch each model page or
 /// HF file tree (cached), score every tag/gguf, keep the best per model,
 /// rank. Both ollama and huggingface entries participate.

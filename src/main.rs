@@ -831,11 +831,19 @@ fn cmd_fit(model: &str, ctx: Option<u64>, kv: &str, parallel: u32, out: &cli::Ou
     } else {
         let cfg = config::Config::load();
         let rt = rt()?;
-        rt.block_on(ops::hub::resolve_by_name(&cfg, model))?.ok_or_else(|| {
-            error::KestrelError::Runtime(format!(
-                "`{model}` is not a local file and no installed model matches it — try `kestrel ls` for loadable names"
-            ))
-        })?
+        // 1) installed inventory (ollama tags, HF-cache repos, raw dirs);
+        // 2) Hub catalogs — score not-yet-pulled models from registry data.
+        match rt.block_on(ops::hub::resolve_by_name(&cfg, model))? {
+            Some(a) => a,
+            None => match rt.block_on(ops::hub::resolve_remote(model)) {
+                Ok(a) => a,
+                Err(e) => {
+                    return Err(error::KestrelError::Runtime(format!(
+                        "`{model}` is not installed locally and not found in the Hub catalogs ({e}) — browse with `kestrel top` → [6] Hub, or pass a file path"
+                    )))
+                }
+            },
+        }
     };
     let kvq = hw::fit::KvQuant::parse(kv)?;
     let ctx = ctx.or(asset.context_max).unwrap_or(4096);
